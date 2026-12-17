@@ -1,0 +1,31 @@
+name = "shawtlive-relay"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+[vars]
+WORKER_LABEL = "ShawtLive Relay"
+# Default aman untuk Jalur 1 (Developer, Cloudflare Free Tier): 20 slot per isolate dengan profil terkunci.
+# Untuk Jalur 2 (Worker backup pribadi user), ubah MAX_CONNECTIONS = "3" dan LOCKED_PROFILE = "false"
+# agar bebas memilih bitrate hingga 320 kbps & stereo.
+MAX_CONNECTIONS = "20"
+MAX_CONNECTIONS_PER_IP = "3"
+LOCKED_PROFILE = "true"
+MAX_PENDING_BYTES = "65536"
+# Sangat disarankan di produksi: batasi domain asal, pisahkan dengan koma (kosongkan untuk izinkan semua)
+ALLOWED_ORIGINS = ""
+
+# Untuk mengamankan worker, jalankan perintah ini (jangan tulis token di file ini):
+#   wrangler secret put RELAY_TOKEN
+
+# Opsional: Penghitung slot global lintas isolate/region via Durable Objects.
+# Tanpa binding ini, Worker otomatis memakai penghitung memori per isolate (aman di Free Tier).
+# Hapus tanda '#' di bawah (perlu paket Workers Paid atau kuota SQLite Durable Objects aktif),
+# lalu jalankan `npx wrangler deploy`:
+# [[durable_objects.bindings]]
+# name = "RELAY_SLOTS"
+# class_name = "RelaySlotCoordinator"
+#
+# [[migrations]]
+# tag = "v1"
+# new_sqlite_classes = ["RelaySlotCoordinator"]
+

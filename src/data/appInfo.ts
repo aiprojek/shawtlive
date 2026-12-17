@@ -1,0 +1,104 @@
+export const APP_NAME = 'ShawtLive';
+export const APP_TAGLINE = 'Siaran Radio Web Mobile-First';
+export const APP_DESCRIPTION =
+  'Aplikasi broadcast radio berbasis web mobile-first dengan pengolahan DSP, perekaman lokal, Web Audio API, WebRTC WHIP, dan jalur ganda Cloudflare Worker.';
+
+/**
+ * Selaraskan nilai ini dengan field "version" di package.json dan README.md setiap kali merilis versi baru.
+ * Mengikuti Semantic Versioning 2.0.0 (lihat bagian Standar Pemversian di README.md).
+ */
+export const APP_VERSION = '1.0.0';
+export const APP_RELEASE_DATE = '17 Desember 2026';
+export const WORKER_COMPAT_VERSION = '1.0';
+
+export interface ProjectLink {
+  label: string;
+  handle: string;
+  url: string;
+  description: string;
+  draft: boolean;
+}
+
+export const APP_LINKS = {
+  developer: {
+    name: 'AI Projek',
+    url: 'https://www.aiprojek01.my.id/',
+    // Opsional: isi email dukungan agar tombol "Buka Aplikasi Email" muncul bila pengiriman masukan gagal.
+    supportEmail: '',
+  },
+  license: {
+    name: 'GNU GPLv3',
+    fullName: 'GNU General Public License v3.0',
+    summary:
+      'Perangkat lunak bebas dan sumber terbuka. Anda bebas menggunakan, mempelajari, memodifikasi, dan membagikan kembali di bawah ketentuan lisensi yang sama.',
+    url: 'https://www.gnu.org/licenses/gpl-3.0.html',
+  },
+  donation: {
+    label: 'Dukung Pengembangan',
+    platform: 'Lynk.id',
+    description: 'Bantu menjaga pengembangan dan biaya operasional jalur gratis ShawtLive.',
+    url: 'https://lynk.id/aiprojek/s/bvBJvdA',
+  },
+  // Ubah `url`, `handle`, dan set `draft: false` setelah repositori GitHub / Telegram resmi aktif.
+  github: {
+    label: 'Repositori GitHub',
+    handle: 'github.com/aiprojek/shawtlive',
+    url: 'https://github.com/aiprojek/shawtlive',
+    description: 'Kode sumber, pelacakan isu, dan kontribusi komunitas.',
+    draft: false,
+  } satisfies ProjectLink,
+  telegram: {
+    label: 'Telegram',
+    handle: 't.me/aiprojek_community/32',
+    url: 'https://t.me/aiprojek_community/32',
+    description: 'Info pembaruan, diskusi pengguna, dan dukungan komunitas.',
+    draft: false,
+  } satisfies ProjectLink,
+} as const;
+
+export interface ReleaseNoteItem {
+  kind: 'Baru' | 'Perbaikan' | 'Keamanan' | 'Panduan';
+  text: string;
+}
+
+export interface ReleaseNote {
+  version: string;
+  date: string;
+  title: string;
+  workerUpdated?: boolean;
+  items: ReleaseNoteItem[];
+}
+
+export const RELEASE_NOTES: readonly ReleaseNote[] = [
+  {
+    version: '1.0.0',
+    date: '17 Des 2026',
+    title: 'Rilis Perdana ShawtLive',
+    items: [
+      {
+        kind: 'Baru',
+        text: 'Siaran radio langsung dari browser dan ponsel ke server Icecast, SHOUTcast v1/v2, Radio.co, serta WebRTC WHIP (termasuk server TURN opsional), lengkap dengan multi-profil, sambung ulang otomatis, pembaruan judul lagu, dan info pendengar.',
+      },
+      {
+        kind: 'Baru',
+        text: 'Jalur relay ganda siap pakai: Jalur 1 utama dengan dukungan hingga dua Worker bawaan berpindah otomatis (atau relay bawaan server), serta Jalur 2 cadangan pribadi gratis di Cloudflare lengkap dengan panduan pembuatan langsung dari browser.',
+      },
+      {
+        kind: 'Baru',
+        text: 'Studio audio dan pengolahan DSP: input ganda dengan pemutar antrean lagu (Web Deck) dan kirim judul otomatis, Talkover/Auto-Ducking, Push-to-Talk, 6 pad soundboard, EQ 10 pita dengan preset kustom, noise gate, high-pass, kompresor, dan limiter.',
+      },
+      {
+        kind: 'Baru',
+        text: 'Rekaman lokal format WAV, MP3, atau WebM Opus dengan simpan bertahap dan pemulihan draf otomatis bila tab tertutup, pemisahan file tanpa jeda, serta penyimpanan lokal berkapasitas besar lengkap dengan indikator ruang.',
+      },
+      {
+        kind: 'Baru',
+        text: 'Dukungan penuh PWA yang bisa diinstal dan dibuka saat offline, pembaruan aman tanpa memutus siaran, perlindungan sesi (peringatan sebelum menutup tab dan deteksi tab ganda), dukungan kontroler MIDI, pintasan keyboard, serta halaman Tentang.',
+      },
+      {
+        kind: 'Keamanan',
+        text: 'Validasi alamat tujuan dan pembatasan koneksi otomatis pada jalur relay, serta ekspor/impor konfigurasi lengkap (JSON & .buttrc) dengan opsi menyembunyikan atau mengenkripsi kata sandi dan token.',
+      },
+    ],
+  },
+];

@@ -1,0 +1,404 @@
+import { formatHostForUrl } from './ssrf.ts';
+
+export type ServerProtocol = 'icecast' | 'shoutcast1' | 'shoutcast2' | 'radioco';
+export type AudioCodec = 'mp3' | 'ogg' | 'opus' | 'aac' | 'flac';
+
+export interface StreamInfoPayload {
+  name?: string;
+  description?: string;
+  genre?: string;
+  url?: string;
+  irc?: string;
+  icq?: string;
+  aim?: string;
+  isPublic?: boolean;
+}
+
+export interface EncodingPayload {
+  mode: 'client-mp3' | 'server-ffmpeg';
+  codec: AudioCodec;
+  sampleRate: number;
+  channels: 1 | 2;
+  bitrate: number;
+  bitrateMode?: 'cbr' | 'vbr' | 'abr';
+  mp3Quality?: number;
+  mp3StereoMode?: 'auto' | 'stereo' | 'joint';
+  vorbisQuality?: number;
+  vorbisMinBitrate?: number;
+  vorbisMaxBitrate?: number;
+  opusApp?: 'audio' | 'voip' | 'lowdelay';
+  opusBandwidth?: 'fullband' | 'superwideband' | 'wideband' | 'mediumband' | 'narrowband';
+  aacProfile?: 'auto' | 'aac_low' | 'aac_he' | 'aac_he_v2';
+  flacLevel?: number;
+}
+
+export interface ConnectPayload {
+  host: string;
+  port: number;
+  protocol: ServerProtocol;
+  icecastMethod?: 'PUT' | 'SOURCE';
+  mountpoint?: string;
+  username?: string;
+  password: string;
+  shoutcastSid?: number;
+  tls?: boolean;
+  rejectUnauthorized?: boolean;
+  customCa?: string;
+  streamInfo?: StreamInfoPayload;
+  encoding: EncodingPayload;
+}
+
+export function cleanHeaderValue(raw: unknown, maxLen = 256): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\r\n\0]+/g, ' ').trim().slice(0, maxLen);
+}
+
+export function normalizeMountpoint(raw: unknown): string {
+  const cleaned = cleanHeaderValue(raw, 200).replace(/\s+/g, '');
+  if (!cleaned) return '/stream';
+  return cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
+}
+
+export function codecMimeType(codec: AudioCodec): string {
+  switch (codec) {
+    case 'mp3':
+      return 'audio/mpeg';
+    case 'ogg':
+    case 'opus':
+      return 'application/ogg';
+    case 'aac':
+      return 'audio/aacp';
+    case 'flac':
+      return 'application/ogg';
+  }
+}
+
+export function buildIcecastHandshake(payload: ConnectPayload, method: 'PUT' | 'SOURCE'): string {
+  const mount = normalizeMountpoint(payload.mountpoint);
+  const user = cleanHeaderValue(payload.username || 'source', 128) || 'source';
+  const pass = cleanHeaderValue(payload.password, 256);
+  const auth = Buffer.from(`${user}:${pass}`, 'utf8').toString('base64');
+  const info = payload.streamInfo ?? {};
+  const mime = codecMimeType(payload.encoding.codec);
+  const audioInfo = `bitrate=${payload.encoding.bitrate};channels=${payload.encoding.channels};samplerate=${payload.encoding.sampleRate}`;
+
+  const lines: string[] = [];
+  if (method === 'PUT') {
+    lines.push(`PUT ${mount} HTTP/1.1`);
+    lines.push(`Host: ${formatHostForUrl(cleanHeaderValue(payload.host))}:${payload.port}`);
+    lines.push('Expect: 100-continue');
+  } else {
+    lines.push(`SOURCE ${mount} HTTP/1.0`);
+  }
+
+  lines.push(`Authorization: Basic ${auth}`);
+  lines.push('User-Agent: ShawtLive/1.0 (BUTT 1.47 compatible)');
+  lines.push(`Content-Type: ${mime}`);
+  lines.push(`ice-name: ${cleanHeaderValue(info.name) || 'ShawtLive Broadcast'}`);
+  if (info.genre) lines.push(`ice-genre: ${cleanHeaderValue(info.genre)}`);
+  if (info.description) lines.push(`ice-description: ${cleanHeaderValue(info.description)}`);
+  if (info.url) lines.push(`ice-url: ${cleanHeaderValue(info.url)}`);
+  if (info.irc) lines.push(`ice-irc: ${cleanHeaderValue(info.irc)}`);
+  if (info.icq) lines.push(`ice-icq: ${cleanHeaderValue(info.icq)}`);
+  if (info.aim) lines.push(`ice-aim: ${cleanHeaderValue(info.aim)}`);
+  lines.push(`ice-public: ${info.isPublic ? '1' : '0'}`);
+  lines.push(`ice-audio-info: ${audioInfo}`);
+  lines.push('');
+  lines.push('');
+  return lines.join('\r\n');
+}
+
+export function buildShoutcastPasswordLine(payload: ConnectPayload): string {
+  const pass = cleanHeaderValue(payload.password, 256);
+  const user = cleanHeaderValue(payload.username, 128);
+  const rawSid = payload.shoutcastSid ?? 1;
+  const sid: number = Number.isInteger(rawSid) && rawSid > 1 ? rawSid : 1;
+  if (payload.protocol === 'shoutcast2') {
+    const base = user ? `${user}:${pass}` : pass;
+    return sid > 1 ? `${base}:#${sid}\r\n` : `${base}\r\n`;
+  }
+  return `${pass}\r\n`;
+}
+
+export function buildShoutcastHeaders(payload: ConnectPayload): string {
+  const info = payload.streamInfo ?? {};
+  const mime = payload.encoding.codec === 'aac' ? 'audio/aacp' : 'audio/mpeg';
+  const lines = [
+    `content-type:${mime}`,
+    `icy-name:${cleanHeaderValue(info.name) || 'ShawtLive Broadcast'}`,
+    `icy-genre:${cleanHeaderValue(info.genre) || 'Various'}`,
+    `icy-url:${cleanHeaderValue(info.url) || 'https://shawtlive.local'}`,
+    `icy-irc:${cleanHeaderValue(info.irc) || 'N/A'}`,
+    `icy-icq:${cleanHeaderValue(info.icq) || 'N/A'}`,
+    `icy-aim:${cleanHeaderValue(info.aim) || 'N/A'}`,
+    `icy-pub:${info.isPublic ? '1' : '0'}`,
+    `icy-br:${payload.encoding.bitrate}`,
+    `icy-sr:${payload.encoding.sampleRate}`,
+    `icy-reset:1`,
+    '',
+    '',
+  ];
+  return lines.join('\r\n');
+}
+
+export function explainUpstreamError(protocol: ServerProtocol, rawResponse: string): string {
+  const firstLine = rawResponse.split(/\r?\n/)[0]?.trim() || rawResponse.trim();
+  if (protocol === 'radioco') {
+    if (/401|403|invalid password|unauthorized/i.test(firstLine)) {
+      return 'Radio.co menolak koneksi. Pastikan ada jadwal Live Event aktif saat ini dan password/DJ login sudah benar.';
+    }
+  }
+  if (/401|unauthorized|invalid password/i.test(firstLine)) {
+    return 'Otentikasi ditolak (401). Periksa username, password source, atau mountpoint server.';
+  }
+  if (/403/.test(firstLine)) {
+    return 'Akses ditolak (403). Mountpoint mungkin sedang dipakai penyiar lain atau kredensial salah.';
+  }
+  if (/404/.test(firstLine)) {
+    return 'Mountpoint tidak ditemukan (404).';
+  }
+  return firstLine ? `Server menolak koneksi: ${firstLine}` : 'Server menutup koneksi tanpa respons.';
+}
+
+const ALLOWED_SAMPLE_RATES = new Set([22050, 24000, 32000, 44100, 48000]);
+const ALLOWED_BITRATES = new Set([32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]);
+const ALLOWED_OPUS_BW = new Set(['narrowband', 'mediumband', 'wideband', 'superwideband', 'fullband']);
+const ALLOWED_OPUS_APP = new Set(['audio', 'voip', 'lowdelay']);
+
+export function clampEncoding(raw: Partial<EncodingPayload> | undefined): EncodingPayload {
+  const codec: AudioCodec =
+    raw?.codec === 'ogg' || raw?.codec === 'opus' || raw?.codec === 'aac' || raw?.codec === 'flac'
+      ? raw.codec
+      : 'mp3';
+  const sampleRate = ALLOWED_SAMPLE_RATES.has(Number(raw?.sampleRate))
+    ? Number(raw?.sampleRate)
+    : 44100;
+  const channels: 1 | 2 = Number(raw?.channels) === 1 ? 1 : 2;
+  const bitrate = ALLOWED_BITRATES.has(Number(raw?.bitrate)) ? Number(raw?.bitrate) : 128;
+
+  // BUTT 1.47.0 fix: ensure Vorbis VBR max >= min (never mistakenly use min as upper limit)
+  const rawMin = Number(raw?.vorbisMinBitrate ?? 0);
+  const rawMax = Number(raw?.vorbisMaxBitrate ?? 0);
+  const vorbisMinBitrate = ALLOWED_BITRATES.has(rawMin) ? rawMin : 0;
+  let vorbisMaxBitrate = ALLOWED_BITRATES.has(rawMax) ? rawMax : 0;
+  if (vorbisMinBitrate > 0 && vorbisMaxBitrate > 0 && vorbisMaxBitrate < vorbisMinBitrate) {
+    vorbisMaxBitrate = vorbisMinBitrate;
+  }
+
+  return {
+    mode: raw?.mode === 'server-ffmpeg' ? 'server-ffmpeg' : 'client-mp3',
+    codec,
+    sampleRate,
+    channels,
+    bitrate,
+    bitrateMode: raw?.bitrateMode === 'vbr' || raw?.bitrateMode === 'abr' ? raw.bitrateMode : 'cbr',
+    mp3Quality: Math.min(9, Math.max(0, Math.round(Number(raw?.mp3Quality ?? 3)))),
+    mp3StereoMode:
+      raw?.mp3StereoMode === 'stereo' || raw?.mp3StereoMode === 'joint'
+        ? raw.mp3StereoMode
+        : 'auto',
+    vorbisQuality: Math.min(10, Math.max(-1, Number(raw?.vorbisQuality ?? 3))),
+    vorbisMinBitrate,
+    vorbisMaxBitrate,
+    opusApp: ALLOWED_OPUS_APP.has(String(raw?.opusApp))
+      ? (raw?.opusApp as 'audio' | 'voip' | 'lowdelay')
+      : 'audio',
+    opusBandwidth: ALLOWED_OPUS_BW.has(String(raw?.opusBandwidth))
+      ? (raw?.opusBandwidth as EncodingPayload['opusBandwidth'])
+      : 'fullband',
+    aacProfile:
+      raw?.aacProfile === 'aac_low' || raw?.aacProfile === 'aac_he' || raw?.aacProfile === 'aac_he_v2'
+        ? raw.aacProfile
+        : 'auto',
+    flacLevel: Math.min(8, Math.max(0, Math.round(Number(raw?.flacLevel ?? 5)))),
+  };
+}
+
+const OPUS_BANDWIDTH_CUTOFF: Record<NonNullable<EncodingPayload['opusBandwidth']>, number> = {
+  narrowband: 4000,
+  mediumband: 6000,
+  wideband: 8000,
+  superwideband: 12000,
+  fullband: 20000,
+};
+
+export function buildFfmpegArgs(enc: EncodingPayload, opts?: { hasLibfdkAac?: boolean }): string[] {
+  const args = [
+    '-hide_banner',
+    '-loglevel',
+    'error',
+    '-f',
+    's16le',
+    '-ar',
+    String(enc.sampleRate),
+    '-ac',
+    String(enc.channels),
+    '-i',
+    'pipe:0',
+    '-fflags',
+    '+nobuffer+flush_packets',
+    '-flush_packets',
+    '1',
+  ];
+
+  switch (enc.codec) {
+    case 'mp3':
+      args.push('-c:a', 'libmp3lame');
+      if (enc.bitrateMode === 'vbr') {
+        args.push('-q:a', String(enc.mp3Quality ?? 3));
+      } else {
+        args.push('-b:a', `${enc.bitrate}k`);
+        if (enc.bitrateMode === 'abr') args.push('-abr', '1');
+      }
+      if (enc.channels === 2 && enc.mp3StereoMode === 'joint') {
+        args.push('-joint_stereo', '1');
+      } else if (enc.channels === 2 && enc.mp3StereoMode === 'stereo') {
+        args.push('-joint_stereo', '0');
+      }
+      args.push('-f', 'mp3', 'pipe:1');
+      break;
+
+    case 'ogg':
+      args.push('-c:a', 'libvorbis');
+      if (enc.bitrateMode === 'vbr') {
+        args.push('-q:a', String(enc.vorbisQuality ?? 3));
+        if (enc.vorbisMinBitrate && enc.vorbisMinBitrate > 0) {
+          args.push('-minrate', `${enc.vorbisMinBitrate}k`);
+        }
+        if (enc.vorbisMaxBitrate && enc.vorbisMaxBitrate > 0) {
+          args.push('-maxrate', `${enc.vorbisMaxBitrate}k`);
+        }
+      } else {
+        args.push('-b:a', `${enc.bitrate}k`);
+      }
+      args.push('-f', 'ogg', 'pipe:1');
+      break;
+
+    case 'opus':
+      args.push('-c:a', 'libopus', '-ar', '48000', '-b:a', `${enc.bitrate}k`);
+      args.push('-application', enc.opusApp ?? 'audio');
+      if (enc.opusBandwidth && OPUS_BANDWIDTH_CUTOFF[enc.opusBandwidth]) {
+        args.push('-cutoff', String(OPUS_BANDWIDTH_CUTOFF[enc.opusBandwidth]));
+      }
+      args.push('-vbr', enc.bitrateMode === 'cbr' ? 'off' : 'on');
+      args.push('-frame_duration', '20');
+      args.push('-f', 'ogg', 'pipe:1');
+      break;
+
+    case 'aac':
+      if (opts?.hasLibfdkAac) {
+        args.push('-c:a', 'libfdk_aac', '-b:a', `${enc.bitrate}k`);
+        if (enc.aacProfile && enc.aacProfile !== 'auto') {
+          args.push('-profile:a', enc.aacProfile);
+        }
+      } else {
+        // Native FFmpeg AAC encoder does not support aac_he / aac_he_v2; fall back cleanly to AAC-LC
+        args.push('-c:a', 'aac', '-b:a', `${enc.bitrate}k`, '-profile:a', 'aac_low');
+      }
+      args.push('-f', 'adts', 'pipe:1');
+      break;
+
+    case 'flac':
+      args.push('-c:a', 'flac', '-compression_level', String(enc.flacLevel ?? 5));
+      args.push('-f', 'ogg', 'pipe:1');
+      break;
+  }
+
+  return args;
+}
+
+export function buildMetadataUrl(params: {
+  protocol: ServerProtocol;
+  host: string;
+  port: number;
+  tls?: boolean;
+  mountpoint?: string;
+  username?: string;
+  password: string;
+  shoutcastSid?: number;
+  song: string;
+}): { url: string; headers: Record<string, string> } {
+  const scheme = params.tls ? 'https' : 'http';
+  const song = cleanHeaderValue(params.song, 300);
+
+  const formattedHost = formatHostForUrl(params.host);
+
+  if (params.protocol === 'icecast' || params.protocol === 'radioco') {
+    const mount = normalizeMountpoint(params.mountpoint);
+    const user = cleanHeaderValue(params.username || 'source', 128) || 'source';
+    const pass = cleanHeaderValue(params.password, 256);
+    const auth = Buffer.from(`${user}:${pass}`, 'utf8').toString('base64');
+    // BUTT 1.47.0: URL-encode mountpoint when submitting a new song
+    const qs = `mode=updinfo&mount=${encodeURIComponent(mount)}&song=${encodeURIComponent(song)}`;
+    return {
+      url: `${scheme}://${formattedHost}:${params.port}/admin/metadata?${qs}`,
+      headers: { Authorization: `Basic ${auth}` },
+    };
+  }
+
+  // SHOUTcast v1 / v2 — BUTT 1.47.0: URL-encode password when submitting a new song
+  const pass = cleanHeaderValue(params.password, 256);
+  const sid = Number.isInteger(params.shoutcastSid) && (params.shoutcastSid ?? 1) >= 1
+    ? params.shoutcastSid
+    : 1;
+  const qs = `pass=${encodeURIComponent(pass)}&sid=${sid}&mode=updinfo&song=${encodeURIComponent(song)}`;
+  return {
+    url: `${scheme}://${formattedHost}:${params.port}/admin.cgi?${qs}`,
+    headers: { 'User-Agent': 'Mozilla/5.0 (ShawtLive; BUTT-compatible)' },
+  };
+}
+
+export function parseListenerCount(
+  protocol: ServerProtocol,
+  text: string,
+  mountpoint?: string,
+): number | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+
+  // Icecast /status-json.xsl or custom JSON (AzuraCast etc.)
+  if (trimmed.startsWith('{')) {
+    try {
+      const data = JSON.parse(trimmed) as Record<string, unknown>;
+      // AzuraCast style
+      const listenersObj = data.listeners as Record<string, unknown> | undefined;
+      if (listenersObj && typeof listenersObj.current === 'number') {
+        return listenersObj.current;
+      }
+      if (typeof data.listeners === 'number') return data.listeners;
+      // SHOUTcast JSON stats
+      if (typeof data.currentlisteners === 'number') return data.currentlisteners;
+      // Icecast icestats
+      const icestats = data.icestats as Record<string, unknown> | undefined;
+      if (icestats?.source) {
+        const sources = Array.isArray(icestats.source) ? icestats.source : [icestats.source];
+        const target = normalizeMountpoint(mountpoint);
+        const match = sources.find((s) => {
+          const listenurl = String((s as Record<string, unknown>)?.listenurl ?? '');
+          return listenurl.endsWith(target);
+        }) as Record<string, unknown> | undefined;
+        const picked = match ?? (sources.length === 1 ? (sources[0] as Record<string, unknown>) : undefined);
+        if (picked && typeof picked.listeners === 'number') return picked.listeners;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  // SHOUTcast XML /7.html fallback (BUTT 1.45.0 safe handling when streamhidestats=all)
+  if (protocol === 'shoutcast1' || protocol === 'shoutcast2') {
+    const xmlMatch = trimmed.match(/<CURRENTLISTENERS>(\d+)<\/CURRENTLISTENERS>/i);
+    if (xmlMatch) return Number.parseInt(xmlMatch[1], 10);
+    const bodyMatch = trimmed.match(/<body[^>]*>([^<]+)<\/body>/i);
+    const csv = (bodyMatch ? bodyMatch[1] : trimmed).split(',');
+    if (csv.length >= 2 && /^\d+$/.test(csv[0].trim())) {
+      return Number.parseInt(csv[0].trim(), 10);
+    }
+    return null;
+  }
+
+  // Plain integer from custom stats URL
+  if (/^\d+$/.test(trimmed)) return Number.parseInt(trimmed, 10);
+  return null;
+}

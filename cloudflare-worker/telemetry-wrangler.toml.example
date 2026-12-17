@@ -1,0 +1,15 @@
+name = "shawtlive-telemetry-proxy"
+main = "telemetry-worker.js"
+compatibility_date = "2025-01-01"
+
+[vars]
+# Mode A (disarankan, lewat /api/register server/Pages): "true"
+# Mode B (direct dari hosting statis/native): "false"
+REQUIRE_WORKER_SECRET = "true"
+# Domain web yang diizinkan pada Mode B, pisahkan dengan koma (jangan pakai "*")
+ALLOWED_ORIGINS = "https://domain-anda.com"
+
+# Setel seluruh secret lewat Wrangler CLI (atau Dashboard Cloudflare), JANGAN tulis di file ini:
+#   npx wrangler secret put GAS_WEBHOOK_URL --config telemetry-wrangler.toml
+#   npx wrangler secret put GAS_SHARED_SECRET --config telemetry-wrangler.toml
+#   npx wrangler secret put WORKER_SHARED_SECRET --config telemetry-wrangler.toml

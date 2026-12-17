@@ -1,0 +1,157 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-display: "Outfit", system-ui, -apple-system, sans-serif;
+  --font-sans: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+:root {
+  color-scheme: dark;
+  --shawt-scale: 1;
+}
+
+html {
+  font-family: var(--font-sans);
+  font-size: calc(16px * var(--shawt-scale));
+  background-color: #0B0C0E;
+  color: #F3F4F6;
+  overflow-x: clip;
+  overscroll-behavior-y: contain;
+}
+
+body {
+  min-height: 100dvh;
+  background-color: #0B0C0E;
+  color: #F3F4F6;
+  overflow-x: clip;
+  overscroll-behavior-y: contain;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tactile dark studio range sliders */
+input[type="range"].studio-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+  touch-action: none;
+}
+
+input[type="range"].studio-slider:focus-visible {
+  outline: 2px solid #E5483F;
+  outline-offset: 3px;
+  border-radius: 6px;
+}
+
+input[type="range"].studio-slider::-webkit-slider-runnable-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: #23272F;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+input[type="range"].studio-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 22px;
+  height: 22px;
+  border-radius: 9999px;
+  background: #F3F4F6;
+  border: 2px solid #0B0C0E;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
+  margin-top: -9px;
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), background-color 120ms ease;
+}
+
+input[type="range"].studio-slider:active::-webkit-slider-thumb {
+  transform: scale(1.12);
+  background: #FFFFFF;
+}
+
+input[type="range"].studio-slider::-moz-range-track {
+  height: 6px;
+  border-radius: 9999px;
+  background: #23272F;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+input[type="range"].studio-slider::-moz-range-thumb {
+  width: 20px;
+  height: 20px;
+  border-radius: 9999px;
+  background: #F3F4F6;
+  border: 2px solid #0B0C0E;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.55);
+}
+
+input[type="range"].studio-slider-accent::-webkit-slider-thumb {
+  background: #E5483F;
+}
+
+input[type="range"].studio-slider-accent::-moz-range-thumb {
+  background: #E5483F;
+}
+
+/* Vertical EQ fader */
+input[type="range"].eq-fader {
+  writing-mode: vertical-lr;
+  direction: rtl;
+  width: 40px;
+  height: 152px;
+  background: transparent;
+  accent-color: #E5483F;
+  cursor: pointer;
+  touch-action: none;
+}
+
+/* Safe area bottom padding for mobile nav */
+.pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+/* Subtle custom scrollbar */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #262A32;
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #363C47;
+}
+
+/* Hide horizontal scrollbar on sub-tab strips */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

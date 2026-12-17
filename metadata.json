@@ -1,0 +1,6 @@
+{
+  "name": "ShawtLive",
+  "description": "Aplikasi broadcast radio berbasis web mobile-first dengan pengolahan DSP, perekaman lokal, Web Audio API, WebRTC WHIP, dan jalur ganda Cloudflare Worker.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

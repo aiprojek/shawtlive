@@ -1,0 +1,1797 @@
+import {
+  DEFAULT_PATH1_POLICY,
+  EQ_BANDS,
+  resolveEffectiveStreamParams,
+} from '../types/broadcast';
+import type {
+  AudioSettings,
+  DevWorkerInfo,
+  DspSettings,
+  EffectiveStreamParams,
+  EncodingSettings,
+  MeterSnapshot,
+  RecCodec,
+  RelayPathChoice,
+  RelayServerConfig,
+  RelaySettings,
+  ServerProfile,
+  ShawtConfig,
+  StreamInfoProfile,
+  TlsSettings,
+} from '../types/broadcast';
+import { dbToLinear, linearToDb } from '../utils/config';
+import { buildWavBlob } from './wavEncoder';
+import { WhipPublisher } from './whipClient';
+
+export interface EngineCallbacks {
+  onMeter: (snapshot: MeterSnapshot) => void;
+  onLog: (level: 'info' | 'success' | 'warn' | 'error', message: string) => void;
+  onStreamState: (state: {
+    status: 'idle' | 'connecting' | 'live' | 'reconnecting' | 'error';
+    activePath?: RelayPathChoice | 'whip' | null;
+    activePathLabel?: string;
+    bytesSent?: number;
+    latencyMs?: number | null;
+    error?: string | null;
+    slotInfo?: { active: number; max: number } | null;
+  }) => void;
+  onRecordProgress: (bytes: number) => void;
+  onRecordDraftStart?: (draft: {
+    id: string;
+    codec: RecCodec;
+    channels: 1 | 2;
+    sampleRate: number;
+    startedAt: number;
+  }) => Promise<void> | void;
+  onRecordDraftChunk?: (
+    draftId: string,
+    index: number,
+    blob: Blob,
+    totalBytes: number,
+  ) => Promise<void> | void;
+  onRecordFinalized: (
+    blob: Blob | null,
+    codec: RecCodec,
+    durationSec: number,
+    draftId?: string,
+    meta?: { sampleRate: number; channels: 1 | 2 },
+  ) => void;
+  onDeckTrackLoaded?: (name: string) => void;
+  onDeckTrackName?: (name: string) => void;
+  onDeckTrackEnded?: () => void;
+}
+
+interface RecSession {
+  id: string;
+  codec: RecCodec;
+  channels: 1 | 2;
+  sampleRate: number;
+  startedAt: number;
+  bytes: number;
+  chunks: Array<Uint8Array<ArrayBuffer> | Blob>;
+  pendingRaw: Uint8Array<ArrayBuffer>[];
+  pendingRawBytes: number;
+  lastFlushTs: number;
+  chunkIndex: number;
+  persistedAny: boolean;
+  draftFailed: boolean;
+  flushChain: Promise<void>;
+  worker: Worker | null;
+  mediaRecorder: MediaRecorder | null;
+  mediaChunks: Blob[];
+  warnedRam: boolean;
+  finalized: boolean;
+}
+
+export interface StreamStartArgs {
+  server: ServerProfile;
+  streamInfo: StreamInfoProfile;
+  audio: AudioSettings;
+  encoding: EncodingSettings;
+  relay: RelaySettings;
+  relayServerConfig: RelayServerConfig;
+  tls: TlsSettings;
+}
+
+function normalizeWsUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  const base = trimmed.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
+  return base.endsWith('/ws') ? base : `${base}/ws`;
+}
+
+function isRelayFailoverError(code?: string): boolean {
+  return (
+    code === 'CAPACITY_FULL' ||
+    code === 'RELAY_UNREACHABLE' ||
+    code === 'CLOSED' ||
+    code === 'IP_LIMIT' ||
+    code === 'TIMEOUT'
+  );
+}
+
+export class ShawtAudioEngine {
+  private ctx: AudioContext | null = null;
+  private initialized = false;
+  private workletLoaded = false;
+
+  // Input nodes
+  private primaryStream: MediaStream | null = null;
+  private primarySource: MediaStreamAudioSourceNode | null = null;
+  private primaryGain: GainNode | null = null;
+  private primaryPttGain: GainNode | null = null;
+  private primaryCrossGain: GainNode | null = null;
+  private primaryAnalyser: AnalyserNode | null = null;
+  private primaryAnalyserBuf = new Float32Array(256);
+
+  private secondaryStream: MediaStream | null = null;
+  private secondarySource: MediaStreamAudioSourceNode | null = null;
+  private secondaryGain: GainNode | null = null;
+  private secondaryCrossGain: GainNode | null = null;
+  private secondaryDuckGain: GainNode | null = null;
+  private soundboardGain: GainNode | null = null;
+  private activePadSources = new Map<string, AudioBufferSourceNode>();
+  private decodedPadCache = new Map<string, { size: number; updatedAt: number; buffer: AudioBuffer }>();
+  private secondaryOsc: OscillatorNode | null = null;
+  private deckAudioEl: HTMLAudioElement | null = null;
+  private deckSource: MediaElementAudioSourceNode | null = null;
+  private deckObjectUrl: string | null = null;
+  private deckTrackName = '';
+  private lastEmittedDeckTrack = '';
+
+  private mixBus: GainNode | null = null;
+  private gateWorklet: AudioWorkletNode | null = null;
+  private hpFilter: BiquadFilterNode | null = null;
+  private eqFilters: BiquadFilterNode[] = [];
+  private compressor: DynamicsCompressorNode | null = null;
+  private compMakeup: GainNode | null = null;
+  private limiter: DynamicsCompressorNode | null = null;
+
+  // Dual routing (DSP vs dry) for stream & record
+  private streamDspGain: GainNode | null = null;
+  private streamDryGain: GainNode | null = null;
+  private streamOutGain: GainNode | null = null;
+  private masterMuteGain: GainNode | null = null;
+
+  private recordDspGain: GainNode | null = null;
+  private recordDryGain: GainNode | null = null;
+  private recordOutGain: GainNode | null = null;
+
+  private monitorGain: GainNode | null = null;
+  private monitorDest: MediaStreamAudioDestinationNode | null = null;
+  private monitorAudioEl: HTMLAudioElement | null = null;
+
+  private streamWorklet: AudioWorkletNode | null = null;
+  private recordWorklet: AudioWorkletNode | null = null;
+  private whipDest: MediaStreamAudioDestinationNode | null = null;
+  private recMediaDest: MediaStreamAudioDestinationNode | null = null;
+  private silentSink: GainNode | null = null;
+
+  // Streaming state
+  private ws: WebSocket | null = null;
+  private streamWorker: Worker | null = null;
+  private whip: WhipPublisher | null = null;
+  private pingTimer: number | null = null;
+  private initialPingTimer: number | null = null;
+  private batchTimer: number | null = null;
+  private whipStatsTimer: number | null = null;
+  private pendingStreamChunks: Uint8Array<ArrayBuffer>[] = [];
+  private pendingStreamBytes = 0;
+  private configuredBufferSize: AudioSettings['bufferSize'] = 4096;
+  private activeBufferSizeOverride: AudioSettings['bufferSize'] | null = null;
+  private lastBytesEmitTs = 0;
+  private bytesSent = 0;
+  private isStreaming = false;
+  private masterMuted = false;
+
+  // Talkover / Auto-Ducking / PTT / Soundboard
+  private duckingEnabled = false;
+  private duckingDepthDb = -12;
+  private duckingThresholdDb = -32;
+  private duckingReleaseMs = 600;
+  private manualTalkover = false;
+  private duckHoldUntilTs = 0;
+  private pttEnabled = false;
+  private pttPressed = false;
+  private soundboardGainDb = -3;
+
+  // Recording state
+  private isRecording = false;
+  private activeRecSession: RecSession | null = null;
+  private pendingRecFinalizations: Set<Promise<void>> = new Set();
+
+  // Metering & silence/signal tracking
+  private holdL = -96;
+  private holdR = -96;
+  private holdTsL = 0;
+  private holdTsR = 0;
+  private signalThresholdDb = -42;
+  private silenceThresholdDb = -54;
+  private signalSec = 0;
+  private silenceSec = 0;
+  private lastMeterTs = 0;
+
+  private callbacks: EngineCallbacks;
+
+  constructor(callbacks: EngineCallbacks) {
+    this.callbacks = callbacks;
+  }
+
+  getDeckAudioElement(): HTMLAudioElement | null {
+    return this.deckAudioEl;
+  }
+
+  getActiveRecordDraftId(): string | null {
+    return this.activeRecSession?.id ?? null;
+  }
+
+  getSampleRate(): number {
+    return this.ctx?.sampleRate ?? 48000;
+  }
+
+  isArmed(): boolean {
+    return this.initialized && this.ctx !== null && this.ctx.state !== 'closed';
+  }
+
+  async resumeIfSuspended(): Promise<void> {
+    if (this.ctx && this.ctx.state === 'suspended') {
+      await this.ctx.resume().catch(() => {});
+    }
+  }
+
+  async ensureInitialized(config: ShawtConfig, requestMic = true): Promise<void> {
+    if (!this.ctx || this.ctx.state === 'closed') {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      this.ctx = new AudioCtx({
+        latencyHint: 'interactive',
+        sampleRate: config.audio.sampleRate,
+      });
+      this.workletLoaded = false;
+    }
+
+    if (this.ctx.state === 'suspended') {
+      await this.ctx.resume();
+    }
+
+    if (!this.workletLoaded) {
+      try {
+        await this.ctx.audioWorklet.addModule('/worklets/shawt-processor.js');
+      } catch {
+        throw new Error('Gagal memuat modul AudioWorklet. Pastikan browser mendukung Web Audio modern.');
+      }
+      this.workletLoaded = true;
+    }
+
+    if (!this.initialized) {
+      this.buildGraph(config);
+      this.initialized = true;
+    }
+
+    if (requestMic && !this.primaryStream) {
+      await this.attachPrimaryMic(config.audio);
+    }
+
+    this.applyAudioSettings(config.audio);
+    this.applyDspSettings(config.dsp);
+    await this.syncSecondarySource(config.audio);
+  }
+
+  private buildGraph(config: ShawtConfig): void {
+    const ctx = this.ctx!;
+    this.primaryGain = ctx.createGain();
+    this.primaryPttGain = ctx.createGain();
+    this.primaryCrossGain = ctx.createGain();
+    this.primaryAnalyser = ctx.createAnalyser();
+    this.primaryAnalyser.fftSize = 256;
+    this.primaryAnalyser.smoothingTimeConstant = 0.2;
+
+    this.secondaryGain = ctx.createGain();
+    this.secondaryCrossGain = ctx.createGain();
+    this.secondaryDuckGain = ctx.createGain();
+    this.soundboardGain = ctx.createGain();
+    this.mixBus = ctx.createGain();
+
+    this.primaryGain.connect(this.primaryPttGain);
+    this.primaryPttGain.connect(this.primaryCrossGain).connect(this.mixBus);
+    this.primaryPttGain.connect(this.primaryAnalyser);
+
+    this.secondaryGain.connect(this.secondaryCrossGain).connect(this.secondaryDuckGain).connect(this.mixBus);
+    this.soundboardGain.connect(this.secondaryDuckGain);
+
+    // DSP Chain: Noise Gate -> HPF -> 10-band EQ -> Compressor -> Makeup -> Limiter
+    this.gateWorklet = new AudioWorkletNode(ctx, 'shawt-audio-processor', {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      outputChannelCount: [2],
+    });
+    this.gateWorklet.port.postMessage({
+      type: 'config',
+      captureEnabled: false,
+      meterEnabled: false,
+      routing: 'stereo',
+      gateEnabled: false,
+    });
+
+    this.hpFilter = ctx.createBiquadFilter();
+    this.hpFilter.type = 'highpass';
+    this.hpFilter.Q.value = 0.707;
+
+    this.eqFilters = EQ_BANDS.map((freq) => {
+      const f = ctx.createBiquadFilter();
+      f.type = 'peaking';
+      f.frequency.value = freq;
+      f.Q.value = 1.4;
+      f.gain.value = 0;
+      return f;
+    });
+
+    this.compressor = ctx.createDynamicsCompressor();
+    this.compMakeup = ctx.createGain();
+    this.limiter = ctx.createDynamicsCompressor();
+    this.limiter.ratio.value = 20;
+    this.limiter.attack.value = 0.001;
+    this.limiter.release.value = 0.06;
+    this.limiter.knee.value = 0;
+
+    let head: AudioNode = this.mixBus;
+    head.connect(this.gateWorklet);
+    this.gateWorklet.connect(this.hpFilter);
+    head = this.hpFilter;
+    for (const band of this.eqFilters) {
+      head.connect(band);
+      head = band;
+    }
+    head.connect(this.compressor);
+    this.compressor.connect(this.compMakeup);
+    this.compMakeup.connect(this.limiter);
+    const dspTail: AudioNode = this.limiter;
+
+    // Stream branch
+    this.streamDspGain = ctx.createGain();
+    this.streamDryGain = ctx.createGain();
+    this.streamOutGain = ctx.createGain();
+    this.masterMuteGain = ctx.createGain();
+
+    dspTail.connect(this.streamDspGain).connect(this.streamOutGain);
+    this.mixBus.connect(this.streamDryGain).connect(this.streamOutGain);
+    this.streamOutGain.connect(this.masterMuteGain);
+
+    // Stream AudioWorklet tap (always active for metering, capture toggled when streaming)
+    this.streamWorklet = new AudioWorkletNode(ctx, 'shawt-audio-processor', {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      outputChannelCount: [2],
+    });
+    this.streamWorklet.port.onmessage = (e) => this.handleStreamWorkletMessage(e.data);
+
+    this.whipDest = ctx.createMediaStreamDestination();
+    this.silentSink = ctx.createGain();
+    this.silentSink.gain.value = 0;
+
+    this.masterMuteGain.connect(this.streamWorklet);
+    this.streamWorklet.connect(this.whipDest);
+    this.streamWorklet.connect(this.silentSink);
+    this.silentSink.connect(ctx.destination);
+
+    // Monitor (Headphones) output
+    this.monitorGain = ctx.createGain();
+    this.monitorGain.gain.value = 0;
+    this.monitorDest = ctx.createMediaStreamDestination();
+    this.masterMuteGain.connect(this.monitorGain);
+    this.monitorGain.connect(this.monitorDest);
+
+    this.monitorAudioEl = document.createElement('audio');
+    this.monitorAudioEl.autoplay = true;
+    this.monitorAudioEl.srcObject = this.monitorDest.stream;
+
+    // Record branch
+    this.recordDspGain = ctx.createGain();
+    this.recordDryGain = ctx.createGain();
+    this.recordOutGain = ctx.createGain();
+    dspTail.connect(this.recordDspGain).connect(this.recordOutGain);
+    this.mixBus.connect(this.recordDryGain).connect(this.recordOutGain);
+
+    this.recordWorklet = new AudioWorkletNode(ctx, 'shawt-audio-processor', {
+      numberOfInputs: 1,
+      numberOfOutputs: 1,
+      outputChannelCount: [2],
+    });
+    this.recordWorklet.port.postMessage({
+      type: 'config',
+      meterEnabled: false,
+      gateEnabled: false,
+    });
+    this.streamWorklet.port.postMessage({
+      type: 'config',
+      gateEnabled: false,
+    });
+    this.recordWorklet.port.onmessage = (e) => this.handleRecordWorkletMessage(e.data);
+    this.recMediaDest = ctx.createMediaStreamDestination();
+    this.recordOutGain.connect(this.recordWorklet);
+    this.recordWorklet.connect(this.recMediaDest);
+    this.recordWorklet.connect(this.silentSink);
+
+    this.applyAudioSettings(config.audio);
+    this.applyDspSettings(config.dsp);
+  }
+
+  async attachPrimaryMic(audio: AudioSettings): Promise<void> {
+    if (!this.ctx || !this.primaryGain) return;
+    if (this.primarySource) {
+      try { this.primarySource.disconnect(); } catch {}
+      this.primarySource = null;
+    }
+    if (this.primaryStream) {
+      this.primaryStream.getTracks().forEach((t) => t.stop());
+      this.primaryStream = null;
+    }
+
+    const constraints: MediaTrackConstraints = {
+      echoCancellation: audio.echoCancellation,
+      noiseSuppression: audio.noiseSuppression,
+      autoGainControl: audio.autoGainControl,
+      channelCount: { ideal: audio.channels },
+      sampleRate: { ideal: audio.sampleRate },
+    };
+    const hasSpecificDevice = Boolean(audio.primaryDeviceId && audio.primaryDeviceId !== 'default');
+    if (hasSpecificDevice) {
+      constraints.deviceId = { exact: audio.primaryDeviceId };
+    }
+
+    try {
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: constraints });
+      } catch (innerErr) {
+        const errName = innerErr instanceof Error ? innerErr.name : '';
+        if (hasSpecificDevice && (errName === 'OverconstrainedError' || errName === 'NotFoundError')) {
+          this.callbacks.onLog('warn', 'Perangkat mikrofon tersimpan tidak ditemukan. Beralih ke mikrofon default sistem.');
+          const fallbackConstraints = { ...constraints };
+          delete fallbackConstraints.deviceId;
+          stream = await navigator.mediaDevices.getUserMedia({ audio: fallbackConstraints });
+        } else {
+          throw innerErr;
+        }
+      }
+      this.primaryStream = stream;
+      this.primarySource = this.ctx.createMediaStreamSource(stream);
+      this.primarySource.connect(this.primaryGain);
+      this.callbacks.onLog('info', `Mikrofon utama aktif (${this.ctx.sampleRate} Hz).`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Izin mikrofon ditolak.';
+      this.callbacks.onLog('warn', `Mikrofon tidak dapat dibuka: ${msg}`);
+      throw new Error(`Tidak dapat mengakses mikrofon: ${msg}`);
+    }
+  }
+
+  async syncSecondarySource(audio: AudioSettings): Promise<void> {
+    if (!this.ctx || !this.secondaryGain) return;
+
+    const stopTone = () => {
+      if (this.secondaryOsc) {
+        try { this.secondaryOsc.stop(); this.secondaryOsc.disconnect(); } catch {}
+        this.secondaryOsc = null;
+      }
+    };
+    const stopSecStream = () => {
+      if (this.secondarySource) {
+        try { this.secondarySource.disconnect(); } catch {}
+        this.secondarySource = null;
+      }
+      if (this.secondaryStream) {
+        this.secondaryStream.getTracks().forEach((t) => t.stop());
+        this.secondaryStream = null;
+      }
+    };
+
+    if (audio.secondaryMode !== 'tone') stopTone();
+    if (audio.secondaryMode !== 'device' && audio.secondaryMode !== 'display') stopSecStream();
+    if (audio.secondaryMode !== 'file' && this.deckAudioEl && !this.deckAudioEl.paused) {
+      this.deckAudioEl.pause();
+    }
+
+    if (audio.secondaryMode === 'tone') {
+      if (!this.secondaryOsc) {
+        const osc = this.ctx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.value = audio.toneFreqHz;
+        osc.connect(this.secondaryGain);
+        osc.start();
+        this.secondaryOsc = osc;
+      } else {
+        this.secondaryOsc.frequency.setTargetAtTime(audio.toneFreqHz, this.ctx.currentTime, 0.02);
+      }
+    } else if (audio.secondaryMode === 'device') {
+      if (!this.secondaryStream) {
+        try {
+          const c: MediaTrackConstraints = {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          };
+          const hasSpecificSec = Boolean(audio.secondaryDeviceId && audio.secondaryDeviceId !== 'default');
+          if (hasSpecificSec) {
+            c.deviceId = { exact: audio.secondaryDeviceId };
+          }
+          let s: MediaStream;
+          try {
+            s = await navigator.mediaDevices.getUserMedia({ audio: c });
+          } catch (innerErr) {
+            const errName = innerErr instanceof Error ? innerErr.name : '';
+            if (hasSpecificSec && (errName === 'OverconstrainedError' || errName === 'NotFoundError')) {
+              this.callbacks.onLog('warn', 'Perangkat input sekunder tidak ditemukan. Beralih ke input default sistem.');
+              const fallback = { ...c };
+              delete fallback.deviceId;
+              s = await navigator.mediaDevices.getUserMedia({ audio: fallback });
+            } else {
+              throw innerErr;
+            }
+          }
+          this.secondaryStream = s;
+          this.secondarySource = this.ctx.createMediaStreamSource(s);
+          this.secondarySource.connect(this.secondaryGain);
+          this.callbacks.onLog('info', 'Input audio sekunder terhubung.');
+        } catch (err) {
+          this.callbacks.onLog('warn', `Input sekunder gagal: ${err instanceof Error ? err.message : 'ditolak'}`);
+        }
+      }
+    }
+  }
+
+  async captureDisplayAudio(): Promise<boolean> {
+    if (!this.ctx || !this.secondaryGain) return false;
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({ audio: true, video: true });
+      // Hentikan track video agar hemat CPU/baterai, simpan audio saja
+      stream.getVideoTracks().forEach((t) => t.stop());
+      if (stream.getAudioTracks().length === 0) {
+        this.callbacks.onLog('warn', 'Tab/layar yang dipilih tidak menyertakan audio.');
+        return false;
+      }
+      if (this.secondarySource) this.secondarySource.disconnect();
+      if (this.secondaryStream) this.secondaryStream.getTracks().forEach((t) => t.stop());
+      this.secondaryStream = stream;
+      this.secondarySource = this.ctx.createMediaStreamSource(stream);
+      this.secondarySource.connect(this.secondaryGain);
+      this.callbacks.onLog('success', 'Audio tab / sistem terhubung ke input sekunder.');
+      return true;
+    } catch {
+      this.callbacks.onLog('warn', 'Pengambilan audio tab / sistem dibatalkan.');
+      return false;
+    }
+  }
+
+  loadDeckFile(file: File, autoPlay = false): void {
+    if (!this.ctx || !this.secondaryGain) return;
+    if (!this.deckAudioEl) {
+      const el = document.createElement('audio');
+      el.crossOrigin = 'anonymous';
+      el.preload = 'auto';
+      el.addEventListener('play', () => {
+        if (this.deckTrackName && this.deckTrackName !== this.lastEmittedDeckTrack) {
+          this.lastEmittedDeckTrack = this.deckTrackName;
+          this.callbacks.onDeckTrackName?.(this.deckTrackName);
+        }
+      });
+      el.addEventListener('ended', () => {
+        this.callbacks.onDeckTrackEnded?.();
+      });
+      this.deckAudioEl = el;
+      this.deckSource = this.ctx.createMediaElementSource(el);
+      this.deckSource.connect(this.secondaryGain);
+    }
+    if (this.deckObjectUrl) URL.revokeObjectURL(this.deckObjectUrl);
+    this.deckObjectUrl = URL.createObjectURL(file);
+    this.deckAudioEl.src = this.deckObjectUrl;
+    const cleanName = file.name
+      .replace(/\.[^.]+$/, '')
+      .replace(/_/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    this.deckTrackName = cleanName || file.name;
+    this.lastEmittedDeckTrack = '';
+    this.callbacks.onDeckTrackLoaded?.(this.deckTrackName);
+    this.callbacks.onLog('info', `File deck dimuat: ${file.name}`);
+    if (autoPlay) {
+      this.deckAudioEl.play().catch(() => {});
+    }
+  }
+
+  applyAudioSettings(audio: AudioSettings): void {
+    this.signalThresholdDb = audio.signalThresholdDb;
+    this.silenceThresholdDb = audio.silenceThresholdDb;
+    this.configuredBufferSize = audio.bufferSize;
+    this.duckingEnabled = Boolean(audio.duckingEnabled);
+    this.duckingDepthDb = audio.duckingDepthDb ?? -12;
+    this.duckingThresholdDb = audio.duckingThresholdDb ?? -32;
+    this.duckingReleaseMs = audio.duckingReleaseMs ?? 600;
+    this.pttEnabled = Boolean(audio.pttEnabled);
+    this.soundboardGainDb = audio.soundboardGainDb ?? -3;
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+
+    if (this.primaryGain) {
+      this.primaryGain.gain.setTargetAtTime(audio.primaryMuted ? 0 : dbToLinear(audio.primaryGainDb), t, 0.015);
+    }
+    if (this.primaryPttGain) {
+      const pttOpen = !this.pttEnabled || this.pttPressed;
+      this.primaryPttGain.gain.setTargetAtTime(pttOpen ? 1 : 0, t, 0.012);
+    }
+    if (this.secondaryGain) {
+      const baseDb = audio.secondaryMode === 'tone' ? audio.toneLevelDb : audio.secondaryGainDb;
+      this.secondaryGain.gain.setTargetAtTime(audio.secondaryMuted ? 0 : dbToLinear(baseDb), t, 0.015);
+    }
+    if (this.soundboardGain) {
+      this.soundboardGain.gain.setTargetAtTime(dbToLinear(this.soundboardGainDb), t, 0.015);
+    }
+    if (this.secondaryDuckGain && !this.duckingEnabled) {
+      const target = this.manualTalkover ? dbToLinear(this.duckingDepthDb) : 1;
+      this.secondaryDuckGain.gain.setTargetAtTime(target, t, 0.04);
+    }
+    if (this.primaryCrossGain && this.secondaryCrossGain) {
+      const hasSec = audio.secondaryMode !== 'none';
+      if (!hasSec) {
+        this.primaryCrossGain.gain.setTargetAtTime(1, t, 0.02);
+        this.secondaryCrossGain.gain.setTargetAtTime(0, t, 0.02);
+      } else {
+        // -1 = primary 100%, 0 = both 100%, +1 = secondary 100% (dj mixer curve)
+        const cf = Math.max(-1, Math.min(1, audio.crossfader));
+        const pGain = cf > 0 ? Math.cos(cf * Math.PI * 0.5) : 1;
+        const sGain = cf < 0 ? Math.cos(-cf * Math.PI * 0.5) : 1;
+        this.primaryCrossGain.gain.setTargetAtTime(pGain, t, 0.02);
+        this.secondaryCrossGain.gain.setTargetAtTime(sGain, t, 0.02);
+      }
+    }
+    if (this.secondaryOsc) {
+      this.secondaryOsc.frequency.setTargetAtTime(audio.toneFreqHz, t, 0.02);
+    }
+    if (this.monitorGain) {
+      this.monitorGain.gain.setTargetAtTime(audio.monitorEnabled ? dbToLinear(audio.monitorGainDb) : 0, t, 0.02);
+    }
+    if (this.monitorAudioEl && audio.monitorEnabled) {
+      this.monitorAudioEl.play().catch(() => {});
+      const elWithSink = this.monitorAudioEl as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
+      if (elWithSink.setSinkId && audio.monitorDeviceId && audio.monitorDeviceId !== 'default') {
+        elWithSink.setSinkId(audio.monitorDeviceId).catch(() => {});
+      }
+    }
+    this.streamWorklet?.port.postMessage({
+      type: 'config',
+      bufferSize: this.activeBufferSizeOverride ?? audio.bufferSize,
+      routing: audio.routing,
+    });
+    this.recordWorklet?.port.postMessage({
+      type: 'config',
+      bufferSize: audio.bufferSize,
+      routing: audio.routing,
+    });
+  }
+
+  applyDspSettings(dsp: DspSettings): void {
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+
+    if (this.hpFilter) {
+      this.hpFilter.frequency.setTargetAtTime(dsp.highPassEnabled ? dsp.highPassFreqHz : 10, t, 0.02);
+    }
+
+    this.eqFilters.forEach((f, idx) => {
+      const gain = dsp.eqEnabled ? (dsp.eqGains[idx] ?? 0) : 0;
+      f.gain.setTargetAtTime(gain, t, 0.02);
+    });
+
+    if (this.compressor && this.compMakeup) {
+      if (dsp.compressorEnabled) {
+        this.compressor.threshold.setTargetAtTime(dsp.compThresholdDb, t, 0.02);
+        this.compressor.ratio.setTargetAtTime(dsp.compAggressive ? Math.min(20, dsp.compRatio * 1.4) : dsp.compRatio, t, 0.02);
+        this.compressor.attack.setTargetAtTime((dsp.compAggressive ? Math.min(dsp.compAttackMs, 4) : dsp.compAttackMs) / 1000, t, 0.02);
+        this.compressor.release.setTargetAtTime(dsp.compReleaseMs / 1000, t, 0.02);
+        this.compressor.knee.setTargetAtTime(dsp.compAggressive ? 0 : dsp.compKneeDb, t, 0.02);
+        this.compMakeup.gain.setTargetAtTime(dbToLinear(dsp.compMakeupDb), t, 0.02);
+      } else {
+        this.compressor.threshold.setTargetAtTime(0, t, 0.02);
+        this.compressor.ratio.setTargetAtTime(1, t, 0.02);
+        this.compMakeup.gain.setTargetAtTime(1, t, 0.02);
+      }
+    }
+
+    if (this.limiter) {
+      this.limiter.threshold.setTargetAtTime(dsp.limiterEnabled ? dsp.limiterCeilingDb : 0, t, 0.01);
+      this.limiter.ratio.setTargetAtTime(dsp.limiterEnabled ? 20 : 1, t, 0.01);
+    }
+
+    this.streamDspGain?.gain.setTargetAtTime(dsp.applyToStream ? 1 : 0, t, 0.02);
+    this.streamDryGain?.gain.setTargetAtTime(dsp.applyToStream ? 0 : 1, t, 0.02);
+    this.recordDspGain?.gain.setTargetAtTime(dsp.applyToRecord ? 1 : 0, t, 0.02);
+    this.recordDryGain?.gain.setTargetAtTime(dsp.applyToRecord ? 0 : 1, t, 0.02);
+
+    this.streamOutGain?.gain.setTargetAtTime(dbToLinear(dsp.streamGainDb), t, 0.015);
+    this.recordOutGain?.gain.setTargetAtTime(dbToLinear(dsp.recordGainDb), t, 0.015);
+
+    this.gateWorklet?.port.postMessage({
+      type: 'config',
+      gateEnabled: dsp.gateEnabled,
+      gateThresholdDb: dsp.gateThresholdDb,
+    });
+  }
+
+  setMasterMuted(muted: boolean): void {
+    this.masterMuted = muted;
+    if (this.ctx && this.masterMuteGain) {
+      this.masterMuteGain.gain.setTargetAtTime(muted ? 0 : 1, this.ctx.currentTime, 0.01);
+    }
+  }
+
+  isMasterMuted(): boolean {
+    return this.masterMuted;
+  }
+
+  setTalkover(active: boolean): void {
+    this.manualTalkover = active;
+    if (this.ctx && this.secondaryDuckGain) {
+      const t = this.ctx.currentTime;
+      if (active) {
+        this.secondaryDuckGain.gain.setTargetAtTime(dbToLinear(this.duckingDepthDb), t, 0.035);
+      } else if (!this.duckingEnabled) {
+        this.secondaryDuckGain.gain.setTargetAtTime(1, t, Math.max(0.08, this.duckingReleaseMs / 1000));
+      }
+    }
+  }
+
+  setPttActive(active: boolean): void {
+    this.pttPressed = active;
+    if (this.ctx && this.primaryPttGain) {
+      const open = !this.pttEnabled || this.pttPressed;
+      this.primaryPttGain.gain.setTargetAtTime(open ? 1 : 0, this.ctx.currentTime, 0.012);
+    }
+  }
+
+  private updateDucking(nowMs: number): void {
+    if (!this.ctx || !this.secondaryDuckGain) return;
+    const t = this.ctx.currentTime;
+    const duckLinear = dbToLinear(this.duckingDepthDb);
+    if (this.manualTalkover) {
+      this.secondaryDuckGain.gain.setTargetAtTime(duckLinear, t, 0.035);
+      return;
+    }
+    if (!this.duckingEnabled) {
+      this.secondaryDuckGain.gain.setTargetAtTime(1, t, 0.06);
+      return;
+    }
+    if (this.primaryAnalyser) {
+      this.primaryAnalyser.getFloatTimeDomainData(this.primaryAnalyserBuf);
+      let sum = 0;
+      for (let i = 0; i < this.primaryAnalyserBuf.length; i += 1) {
+        const s = this.primaryAnalyserBuf[i];
+        sum += s * s;
+      }
+      const rms = Math.sqrt(sum / this.primaryAnalyserBuf.length);
+      const db = linearToDb(rms);
+      if (db >= this.duckingThresholdDb) {
+        this.duckHoldUntilTs = nowMs + 180;
+      }
+    }
+    if (nowMs < this.duckHoldUntilTs) {
+      this.secondaryDuckGain.gain.setTargetAtTime(duckLinear, t, 0.035);
+    } else {
+      const releaseTau = Math.max(0.08, this.duckingReleaseMs / 1000);
+      this.secondaryDuckGain.gain.setTargetAtTime(1, t, releaseTau);
+    }
+  }
+
+  async playSoundboardPad(
+    id: string,
+    blob: Blob,
+    updatedAt: number,
+    onEnded?: () => void,
+  ): Promise<boolean> {
+    if (!this.ctx || !this.soundboardGain) return false;
+    if (this.ctx.state === 'suspended') {
+      await this.ctx.resume().catch(() => {});
+    }
+    this.stopSoundboardPad(id);
+    try {
+      const cached = this.decodedPadCache.get(id);
+      let buffer: AudioBuffer;
+      if (cached && cached.size === blob.size && cached.updatedAt === updatedAt) {
+        buffer = cached.buffer;
+      } else {
+        const arr = await blob.arrayBuffer();
+        buffer = await this.ctx.decodeAudioData(arr.slice(0));
+        this.decodedPadCache.set(id, { size: blob.size, updatedAt, buffer });
+      }
+      const src = this.ctx.createBufferSource();
+      src.buffer = buffer;
+      src.connect(this.soundboardGain);
+      src.onended = () => {
+        if (this.activePadSources.get(id) === src) {
+          this.activePadSources.delete(id);
+          onEnded?.();
+        }
+      };
+      this.activePadSources.set(id, src);
+      src.start(0);
+      return true;
+    } catch {
+      this.callbacks.onLog('error', 'Gagal memutar file audio soundboard. Pastikan format didukung browser.');
+      onEnded?.();
+      return false;
+    }
+  }
+
+  stopSoundboardPad(id: string): void {
+    const src = this.activePadSources.get(id);
+    if (!src) return;
+    this.activePadSources.delete(id);
+    src.onended = null;
+    try {
+      src.stop();
+    } catch {
+      // already stopped
+    }
+    try {
+      src.disconnect();
+    } catch {
+      // ignore
+    }
+  }
+
+  stopAllSoundboardPads(): void {
+    for (const id of [...this.activePadSources.keys()]) {
+      this.stopSoundboardPad(id);
+    }
+  }
+
+  evictSoundboardCache(id: string): void {
+    this.stopSoundboardPad(id);
+    this.decodedPadCache.delete(id);
+  }
+
+  private handleStreamWorkletMessage(msg: {
+    type: string;
+    peakL?: number;
+    peakR?: number;
+    rmsL?: number;
+    rmsR?: number;
+    left?: Float32Array;
+    right?: Float32Array;
+  }): void {
+    if (msg.type === 'meter') {
+      const now = performance.now();
+      const dt = this.lastMeterTs > 0 ? Math.min(0.25, (now - this.lastMeterTs) / 1000) : 0.033;
+      this.lastMeterTs = now;
+      this.updateDucking(now);
+
+      const pL = linearToDb(msg.peakL ?? 0);
+      const pR = linearToDb(msg.peakR ?? 0);
+      const rL = linearToDb(msg.rmsL ?? 0);
+      const rR = linearToDb(msg.rmsR ?? 0);
+
+      if (pL >= this.holdL || now - this.holdTsL > 1100) {
+        this.holdL = pL;
+        this.holdTsL = now;
+      } else {
+        this.holdL = Math.max(pL, this.holdL - 18 * dt);
+      }
+      if (pR >= this.holdR || now - this.holdTsR > 1100) {
+        this.holdR = pR;
+        this.holdTsR = now;
+      } else {
+        this.holdR = Math.max(pR, this.holdR - 18 * dt);
+      }
+
+      const maxPeak = Math.max(pL, pR);
+      const hasSignal = maxPeak >= this.signalThresholdDb;
+      if (hasSignal) {
+        this.signalSec += dt;
+        this.silenceSec = 0;
+      } else if (maxPeak <= this.silenceThresholdDb) {
+        this.silenceSec += dt;
+        this.signalSec = 0;
+      }
+
+      this.callbacks.onMeter({
+        peakL: pL,
+        peakR: pR,
+        rmsL: rL,
+        rmsR: rR,
+        holdL: this.holdL,
+        holdR: this.holdR,
+        clipL: (msg.peakL ?? 0) >= 0.99,
+        clipR: (msg.peakR ?? 0) >= 0.99,
+        gainReductionDb: this.compressor ? Math.abs(this.compressor.reduction) : 0,
+        signalSec: this.signalSec,
+        silenceSec: this.silenceSec,
+        hasSignal,
+      });
+      return;
+    }
+
+    if (msg.type === 'pcm' && msg.left && msg.right) {
+      if (this.isStreaming && this.streamWorker) {
+        this.streamWorker.postMessage(
+          { type: 'pcm', left: msg.left, right: msg.right },
+          [msg.left.buffer, msg.right.buffer],
+        );
+      } else {
+        this.forwardRecycle(this.streamWorklet, msg.left, msg.right);
+      }
+    }
+  }
+
+  private handleRecordWorkletMessage(msg: {
+    type: string;
+    left?: Float32Array;
+    right?: Float32Array;
+  }): void {
+    if (msg.type === 'pcm' && msg.left && msg.right) {
+      const worker = this.isRecording ? this.activeRecSession?.worker : null;
+      if (worker) {
+        worker.postMessage(
+          { type: 'pcm', left: msg.left, right: msg.right },
+          [msg.left.buffer, msg.right.buffer],
+        );
+      } else {
+        this.forwardRecycle(this.recordWorklet, msg.left, msg.right);
+      }
+    }
+  }
+
+  private forwardRecycle(worklet: AudioWorkletNode | null, left: unknown, right: unknown): void {
+    if (!worklet || !this.ctx || this.ctx.state === 'closed') return;
+    if (!(left instanceof Float32Array) || !(right instanceof Float32Array)) return;
+    if (left.byteLength === 0 || right.byteLength === 0) return;
+    const transfers: Transferable[] = [left.buffer];
+    if (right.buffer !== left.buffer) transfers.push(right.buffer);
+    try {
+      worklet.port.postMessage({ type: 'recycle', left, right }, transfers);
+    } catch {
+      // ignore if port/buffer detached during teardown
+    }
+  }
+
+  async startBroadcast(args: StreamStartArgs): Promise<void> {
+    await this.stopBroadcast(true);
+    this.bytesSent = 0;
+    const { server } = args;
+
+    if (server.type === 'whip') {
+      await this.startWhip(args);
+      return;
+    }
+
+    if (!server.host.trim()) {
+      throw new Error('Alamat host server radio belum diisi.');
+    }
+
+    const preferred = args.relay.preferredPath;
+    const canFailover =
+      args.relay.autoFailover &&
+      preferred === 'path1' &&
+      Boolean(args.relay.path2Url.trim());
+
+    try {
+      await this.connectViaRelay(args, preferred);
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (canFailover && isRelayFailoverError(code)) {
+        this.callbacks.onLog('warn', 'Jalur 1 penuh atau tidak merespons. Otomatis beralih ke Jalur 2 (Backup)...');
+        await this.connectViaRelay(args, 'path2');
+        return;
+      }
+      throw err;
+    }
+  }
+
+  private async startWhip(args: StreamStartArgs): Promise<void> {
+    if (!this.whipDest) throw new Error('Audio engine belum siap.');
+    this.callbacks.onStreamState({
+      status: 'connecting',
+      activePath: 'whip',
+      activePathLabel: 'WebRTC WHIP (Langsung)',
+      error: null,
+    });
+    const whip = new WhipPublisher();
+    this.whip = whip;
+    try {
+      const turnUrl = args.server.whipTurnUrl?.trim();
+      await whip.start(this.whipDest.stream, {
+        endpointUrl: args.server.whipUrl,
+        bearerToken: args.server.whipToken,
+        stereo: args.encoding.whipStereo,
+        dtx: args.encoding.whipDtx,
+        fec: args.encoding.whipFec,
+        bitrateKbps: args.encoding.whipBitrateKbps,
+        turnServer: turnUrl
+          ? {
+              url: turnUrl,
+              username: args.server.whipTurnUsername?.trim() || undefined,
+              credential: args.server.whipTurnCredential || undefined,
+            }
+          : undefined,
+        onStateChange: (st) => {
+          if (st === 'failed' || st === 'disconnected') {
+            this.isStreaming = false;
+            this.callbacks.onLog('error', `Koneksi WebRTC WHIP terputus (${st}).`);
+            this.callbacks.onStreamState({ status: 'error', error: 'Koneksi WebRTC WHIP terputus.' });
+          }
+        },
+      });
+      this.isStreaming = true;
+      this.callbacks.onLog('success', 'Terhubung ke WebRTC WHIP (latensi rendah).');
+      this.callbacks.onStreamState({
+        status: 'live',
+        activePath: 'whip',
+        activePathLabel: 'WebRTC WHIP (Langsung)',
+        bytesSent: 0,
+        latencyMs: null,
+        error: null,
+      });
+      this.whipStatsTimer = window.setInterval(async () => {
+        if (!this.whip) return;
+        const s = await this.whip.getStatsSummary();
+        this.bytesSent = s.bytesSent;
+        this.callbacks.onStreamState({
+          status: 'live',
+          activePath: 'whip',
+          activePathLabel: 'WebRTC WHIP (Langsung)',
+          bytesSent: s.bytesSent,
+          latencyMs: s.rttMs,
+        });
+      }, 1500);
+    } catch (err) {
+      await whip.stop();
+      this.whip = null;
+      const msg = err instanceof Error ? err.message : 'Gagal terhubung ke WHIP.';
+      this.callbacks.onStreamState({ status: 'error', error: msg });
+      throw err;
+    }
+  }
+
+  private async fetchDevWorkerTicket(worker: DevWorkerInfo): Promise<string> {
+    if (!worker.requiresAuth) return '';
+    try {
+      const res = await fetch('/api/relay/dev-ticket', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ index: worker.index }),
+      });
+      if (!res.ok) {
+        const e = new Error(`Gagal memperoleh tiket akses ${worker.label}.`) as Error & { code?: string };
+        e.code = 'RELAY_UNREACHABLE';
+        throw e;
+      }
+      const data = (await res.json()) as { ticket?: string };
+      return data.ticket ?? '';
+    } catch (err) {
+      if ((err as { code?: string })?.code) throw err;
+      const e = new Error(`Tidak dapat menghubungi server tiket untuk ${worker.label}.`) as Error & { code?: string };
+      e.code = 'RELAY_UNREACHABLE';
+      throw e;
+    }
+  }
+
+  private async connectViaRelay(args: StreamStartArgs, pathChoice: RelayPathChoice): Promise<void> {
+    const { relay, relayServerConfig } = args;
+
+    if (pathChoice === 'path2') {
+      if (!relay.path2Url.trim()) {
+        throw new Error('URL Cloudflare Worker Jalur 2 (Backup) belum diisi.');
+      }
+      await this.connectSingleRelayEndpoint(args, {
+        pathChoice: 'path2',
+        wsUrl: normalizeWsUrl(relay.path2Url),
+        workerToken: relay.path2Token.trim(),
+        pathLabel: relay.path2Label.trim() || 'Jalur 2 (Backup)',
+        isCloudflareWorker: true,
+      });
+      return;
+    }
+
+    const devWorkers: DevWorkerInfo[] =
+      relayServerConfig.devWorkers && relayServerConfig.devWorkers.length > 0
+        ? relayServerConfig.devWorkers
+        : relayServerConfig.devWorkerConfigured && relayServerConfig.devWorkerWsUrl
+          ? [
+              {
+                index: 0,
+                label: relayServerConfig.devWorkerLabel || 'Jalur 1 (Utama)',
+                wsUrl: relayServerConfig.devWorkerWsUrl,
+                requiresAuth: relayServerConfig.devWorkerRequiresAuth,
+              },
+            ]
+          : [];
+
+    if (devWorkers.length === 0) {
+      if (relayServerConfig.builtinRelayDisabled) {
+        const e = new Error('Relay bawaan dinonaktifkan oleh administrator. Gunakan Jalur 2 (Worker pribadi).') as Error & { code?: string };
+        e.code = 'RELAY_UNREACHABLE';
+        throw e;
+      }
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      await this.connectSingleRelayEndpoint(args, {
+        pathChoice: 'path1',
+        wsUrl: `${proto}//${window.location.host}/ws/relay`,
+        workerToken: '',
+        pathLabel: 'Jalur 1 (Relay Bawaan)',
+        isCloudflareWorker: false,
+      });
+      return;
+    }
+
+    let lastErr: unknown = null;
+    for (let i = 0; i < devWorkers.length; i += 1) {
+      const worker = devWorkers[i];
+      const label = worker.label || `Jalur 1 (${i === 0 ? 'Utama' : `Cadangan ${i}`})`;
+      try {
+        const workerToken = await this.fetchDevWorkerTicket(worker);
+        await this.connectSingleRelayEndpoint(args, {
+          pathChoice: 'path1',
+          wsUrl: worker.wsUrl,
+          workerToken,
+          pathLabel: label,
+          isCloudflareWorker: true,
+        });
+        return;
+      } catch (err) {
+        lastErr = err;
+        const code = (err as { code?: string })?.code;
+        const next = devWorkers[i + 1];
+        if (next && isRelayFailoverError(code)) {
+          const nextLabel = next.label || `Jalur 1 (Cadangan ${i + 1})`;
+          this.callbacks.onLog('warn', `${label} penuh atau tidak merespons. Mencoba ${nextLabel}...`);
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr ?? new Error('Gagal terhubung ke Jalur 1.');
+  }
+
+  private async connectSingleRelayEndpoint(
+    args: StreamStartArgs,
+    target: {
+      pathChoice: RelayPathChoice;
+      wsUrl: string;
+      workerToken: string;
+      pathLabel: string;
+      isCloudflareWorker: boolean;
+    },
+  ): Promise<void> {
+    const { server, streamInfo, audio, encoding, relayServerConfig, tls } = args;
+    const { pathChoice, wsUrl, workerToken, pathLabel, isCloudflareWorker } = target;
+
+    this.callbacks.onStreamState({
+      status: 'connecting',
+      activePath: pathChoice,
+      activePathLabel: pathLabel,
+      error: null,
+    });
+    this.callbacks.onLog('info', `Menghubungkan ke ${server.host}:${server.port} via ${pathLabel}...`);
+
+    const eff = resolveEffectiveStreamParams({
+      pathChoice,
+      isWhip: false,
+      audio,
+      encoding,
+      policy: relayServerConfig.path1Policy ?? DEFAULT_PATH1_POLICY,
+      isCloudflareWorker,
+      hasFfmpeg: relayServerConfig.builtInRelay.hasFfmpeg,
+    });
+
+    if (eff.locked) {
+      const adjusted =
+        encoding.engine !== eff.engine ||
+        encoding.codec !== eff.codec ||
+        encoding.bitrate !== eff.bitrate ||
+        encoding.bitrateMode !== eff.bitrateMode ||
+        audio.sampleRate !== eff.sampleRate ||
+        audio.channels !== eff.channels ||
+        audio.bufferSize !== eff.bufferSize;
+      if (adjusted) {
+        this.callbacks.onLog(
+          'info',
+          `Profil aman Jalur 1 diterapkan: MP3 ${eff.bitrate} kbps CBR · 44.1 kHz · Mono · buffer 4096 (pengaturan pribadi Anda tetap tersimpan untuk Jalur 2).`,
+        );
+      }
+    } else if (isCloudflareWorker && encoding.engine === 'server-ffmpeg') {
+      this.callbacks.onLog('info', 'Cloudflare Worker memakai encoder MP3 di Web Worker browser untuk latensi rendah.');
+    }
+
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const ws = new WebSocket(wsUrl);
+      ws.binaryType = 'arraybuffer';
+      this.ws = ws;
+
+      let connectTimeout = 0;
+      const failPending = (err: Error & { code?: string }) => {
+        if (settled) return;
+        clearTimeout(connectTimeout);
+        settled = true;
+        try { ws.close(); } catch {}
+        if (this.ws === ws) this.ws = null;
+        reject(err);
+      };
+
+      connectTimeout = window.setTimeout(() => {
+        const e = new Error(`Waktu koneksi ke ${pathLabel} habis.`) as Error & { code?: string };
+        e.code = 'RELAY_UNREACHABLE';
+        failPending(e);
+      }, 12_000);
+
+      ws.onopen = () => {
+        if (this.ws !== ws) return;
+        ws.send(
+          JSON.stringify({
+            type: 'connect',
+            workerToken,
+            host: server.host.trim(),
+            port: server.port,
+            protocol: server.type,
+            icecastMethod: server.icecastMethod,
+            mountpoint: server.mountpoint,
+            username: server.username,
+            password: server.password,
+            shoutcastSid: server.shoutcastSid,
+            tls: server.tls,
+            rejectUnauthorized: !tls.ignoreCertErrors,
+            customCa: tls.customCaPem || undefined,
+            streamInfo,
+            encoding: {
+              ...encoding,
+              mode: eff.engine,
+              codec: eff.codec,
+              bitrate: eff.bitrate,
+              bitrateMode: eff.bitrateMode,
+              sampleRate: eff.sampleRate,
+              channels: eff.channels,
+            },
+          }),
+        );
+      };
+
+      ws.onmessage = (event) => {
+        if (this.ws !== ws) return;
+        if (typeof event.data !== 'string') return;
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(event.data) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        if (msg.type === 'connected') {
+          clearTimeout(connectTimeout);
+          settled = true;
+          this.configuredBufferSize = audio.bufferSize;
+          this.startStreamWorker(eff);
+          this.isStreaming = true;
+          const active = Number(msg.active ?? 0);
+          const max = Number(msg.max ?? 0);
+          this.callbacks.onLog(
+            'success',
+            `On Air melalui ${pathLabel} (${eff.codec.toUpperCase()} ${eff.bitrate} kbps · ${(eff.sampleRate / 1000).toFixed(1)} kHz · ${eff.channels === 1 ? 'Mono' : 'Stereo'}).`,
+          );
+          this.callbacks.onStreamState({
+            status: 'live',
+            activePath: pathChoice,
+            activePathLabel: pathLabel,
+            bytesSent: 0,
+            latencyMs: null,
+            error: null,
+            slotInfo: max > 0 ? { active, max } : null,
+          });
+          const sendPing = () => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+            }
+          };
+          this.initialPingTimer = window.setTimeout(sendPing, 1500);
+          this.pingTimer = window.setInterval(sendPing, eff.pingIntervalMs);
+          resolve();
+          return;
+        }
+
+        if (msg.type === 'pong') {
+          const rtt = typeof msg.ts === 'number' ? Math.max(0, Date.now() - msg.ts) : null;
+          const serverBytes = typeof msg.bytesSent === 'number' ? msg.bytesSent : this.bytesSent;
+          const active = Number(msg.active ?? 0);
+          const max = Number(msg.max ?? 0);
+          this.callbacks.onStreamState({
+            status: 'live',
+            activePath: pathChoice,
+            activePathLabel: pathLabel,
+            bytesSent: Math.max(this.bytesSent, serverBytes),
+            latencyMs: rtt,
+            slotInfo: max > 0 ? { active, max } : null,
+          });
+          return;
+        }
+
+        if (msg.type === 'error') {
+          const message = String(msg.message ?? 'Koneksi relay bermasalah.');
+          const code = String(msg.code ?? 'ERROR');
+          if (!settled) {
+            const e = new Error(message) as Error & { code?: string };
+            e.code = code;
+            failPending(e);
+          } else {
+            this.callbacks.onLog('error', message);
+            this.teardownStreamTransport();
+            this.callbacks.onStreamState({ status: 'error', error: message });
+          }
+        }
+      };
+
+      ws.onerror = () => {
+        const e = new Error(`Tidak dapat menjangkau ${pathLabel}.`) as Error & { code?: string };
+        e.code = 'RELAY_UNREACHABLE';
+        failPending(e);
+      };
+
+      ws.onclose = (ev) => {
+        clearTimeout(connectTimeout);
+        if (!settled) {
+          const e = new Error(ev.reason || `Koneksi ke ${pathLabel} ditutup.`) as Error & { code?: string };
+          e.code = ev.code === 1013 ? 'CAPACITY_FULL' : 'CLOSED';
+          failPending(e);
+        } else if (this.isStreaming && this.ws === ws) {
+          this.callbacks.onLog('warn', 'Koneksi relay terputus.');
+          this.teardownStreamTransport();
+          this.callbacks.onStreamState({ status: 'error', error: 'Koneksi relay terputus.' });
+        }
+      };
+    });
+  }
+
+  private startStreamWorker(eff: EffectiveStreamParams): void {
+    if (this.streamWorker) {
+      this.streamWorker.terminate();
+      this.streamWorker = null;
+    }
+    if (this.batchTimer !== null) {
+      clearInterval(this.batchTimer);
+      this.batchTimer = null;
+    }
+    this.pendingStreamChunks = [];
+    this.pendingStreamBytes = 0;
+    this.lastBytesEmitTs = Date.now();
+    this.activeBufferSizeOverride = eff.locked ? eff.bufferSize : null;
+
+    const worker = new Worker(new URL('./encoderWorker.ts', import.meta.url), { type: 'module' });
+    this.streamWorker = worker;
+
+    const maxFlushBytes = eff.locked ? 16_384 : 32_768;
+    const flushBatch = () => {
+      if (this.pendingStreamBytes === 0) return;
+      let merged: Uint8Array<ArrayBuffer>;
+      if (this.pendingStreamChunks.length === 1) {
+        merged = this.pendingStreamChunks[0];
+      } else {
+        merged = new Uint8Array(this.pendingStreamBytes);
+        let offset = 0;
+        for (const chunk of this.pendingStreamChunks) {
+          merged.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+      }
+      this.pendingStreamChunks = [];
+      this.pendingStreamBytes = 0;
+
+      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+        // Backpressure guard: drop batch if socket send queue exceeds per-slot cap
+        if (this.ws.bufferedAmount + merged.byteLength <= eff.maxPendingBytes) {
+          this.ws.send(merged);
+          this.bytesSent += merged.byteLength;
+          const now = Date.now();
+          if (now - this.lastBytesEmitTs >= 1500) {
+            this.lastBytesEmitTs = now;
+            this.callbacks.onStreamState({ status: 'live', bytesSent: this.bytesSent });
+          }
+        }
+      }
+    };
+
+    worker.onmessage = (event) => {
+      const msg = event.data;
+      if (msg?.type === 'recycle') {
+        this.forwardRecycle(this.streamWorklet, msg.left, msg.right);
+        return;
+      }
+      if (msg?.type === 'chunk' && msg.data instanceof ArrayBuffer) {
+        const u8 = new Uint8Array(msg.data);
+        if (u8.byteLength === 0) return;
+        if (this.pendingStreamBytes > 0 && this.pendingStreamBytes + u8.byteLength > maxFlushBytes) {
+          flushBatch();
+        }
+        this.pendingStreamChunks.push(u8);
+        this.pendingStreamBytes += u8.byteLength;
+        if (this.pendingStreamBytes >= maxFlushBytes) {
+          flushBatch();
+        }
+      }
+    };
+
+    this.batchTimer = window.setInterval(flushBatch, eff.batchMs);
+
+    worker.postMessage({
+      type: 'init',
+      format: eff.engine === 'client-mp3' ? 'mp3' : 'pcm-s16le',
+      inputSampleRate: this.ctx?.sampleRate ?? 44100,
+      targetSampleRate: eff.sampleRate,
+      channels: eff.channels,
+      bitrate: eff.bitrate,
+    });
+
+    this.streamWorklet?.port.postMessage({
+      type: 'config',
+      bufferSize: eff.bufferSize,
+      captureEnabled: true,
+    });
+  }
+
+  private teardownStreamTransport(): void {
+    this.isStreaming = false;
+    this.activeBufferSizeOverride = null;
+    this.pendingStreamChunks = [];
+    this.pendingStreamBytes = 0;
+    this.streamWorklet?.port.postMessage({
+      type: 'config',
+      captureEnabled: false,
+      bufferSize: this.configuredBufferSize,
+    });
+    if (this.batchTimer !== null) {
+      clearInterval(this.batchTimer);
+      this.batchTimer = null;
+    }
+    if (this.initialPingTimer !== null) {
+      clearTimeout(this.initialPingTimer);
+      this.initialPingTimer = null;
+    }
+    if (this.pingTimer !== null) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.whipStatsTimer !== null) {
+      clearInterval(this.whipStatsTimer);
+      this.whipStatsTimer = null;
+    }
+    if (this.streamWorker) {
+      this.streamWorker.terminate();
+      this.streamWorker = null;
+    }
+    if (this.ws) {
+      try {
+        if (this.ws.readyState === WebSocket.OPEN) {
+          this.ws.send(JSON.stringify({ type: 'disconnect' }));
+        }
+        this.ws.close(1000, 'Stopped');
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+  }
+
+  async stopBroadcast(silent = false): Promise<void> {
+    this.teardownStreamTransport();
+    if (this.whip) {
+      await this.whip.stop();
+      this.whip = null;
+    }
+    if (!silent) {
+      this.callbacks.onLog('info', 'Siaran dihentikan.');
+      this.callbacks.onStreamState({
+        status: 'idle',
+        activePath: null,
+        activePathLabel: '',
+        latencyMs: null,
+        error: null,
+      });
+    }
+  }
+
+  private enqueueRecChunk(session: RecSession, blob: Blob, isMedia = false): void {
+    if (blob.size <= 0) return;
+    const hook = this.callbacks.onRecordDraftChunk;
+    if (!hook || session.draftFailed) {
+      if (isMedia) session.mediaChunks.push(blob);
+      else session.chunks.push(blob);
+      return;
+    }
+    const idx = session.chunkIndex;
+    session.chunkIndex += 1;
+    const snapshotBytes = session.bytes;
+    session.flushChain = session.flushChain.then(async () => {
+      if (session.draftFailed) {
+        if (isMedia) session.mediaChunks.push(blob);
+        else session.chunks.push(blob);
+        return;
+      }
+      try {
+        await hook(session.id, idx, blob, snapshotBytes);
+        session.persistedAny = true;
+      } catch {
+        session.draftFailed = true;
+        if (isMedia) session.mediaChunks.push(blob);
+        else session.chunks.push(blob);
+        this.callbacks.onLog(
+          'warn',
+          'Penyimpanan bertahap rekaman terkendala; sisa audio ditahan sementara di memori.',
+        );
+      }
+    });
+  }
+
+  private flushPendingRaw(session: RecSession): void {
+    if (session.pendingRaw.length === 0) return;
+    const blob = new Blob(session.pendingRaw);
+    session.pendingRaw = [];
+    session.pendingRawBytes = 0;
+    session.lastFlushTs = Date.now();
+    this.enqueueRecChunk(session, blob, false);
+  }
+
+  // Independent Local Recorder (WAV, MP3 via Worker, or WebM/Opus via MediaRecorder)
+  private createRecSession(codec: RecCodec, bitrate: number, channels: 1 | 2): RecSession {
+    const sampleRate = this.ctx?.sampleRate ?? 48000;
+    const startedAt = Date.now();
+    const id = `draft-${startedAt}-${Math.random().toString(36).slice(2, 8)}`;
+    const session: RecSession = {
+      id,
+      codec,
+      channels,
+      sampleRate,
+      startedAt,
+      bytes: 0,
+      chunks: [],
+      pendingRaw: [],
+      pendingRawBytes: 0,
+      lastFlushTs: startedAt,
+      chunkIndex: 0,
+      persistedAny: false,
+      draftFailed: false,
+      flushChain: Promise.resolve(),
+      worker: null,
+      mediaRecorder: null,
+      mediaChunks: [],
+      warnedRam: false,
+      finalized: false,
+    };
+
+    if (this.callbacks.onRecordDraftStart) {
+      session.flushChain = Promise.resolve()
+        .then(() =>
+          this.callbacks.onRecordDraftStart?.({
+            id,
+            codec,
+            channels,
+            sampleRate,
+            startedAt,
+          }),
+        )
+        .catch(() => {
+          session.draftFailed = true;
+        });
+    }
+
+    const FLUSH_BYTES = 512 * 1024; // 512 KB per incremental Dexie slice
+    const FLUSH_INTERVAL_MS = 2000;
+    const WAV_SIZE_WARN = 500 * 1024 * 1024;
+
+    if (codec === 'webm-opus' && this.recMediaDest && typeof MediaRecorder !== 'undefined') {
+      const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : 'audio/webm';
+      const mr = new MediaRecorder(this.recMediaDest.stream, {
+        mimeType: mime,
+        audioBitsPerSecond: bitrate * 1000,
+      });
+      session.mediaRecorder = mr;
+      mr.ondataavailable = (e) => {
+        if (e.data.size > 0) {
+          session.bytes += e.data.size;
+          this.enqueueRecChunk(session, e.data, true);
+          if (this.activeRecSession === session) {
+            this.callbacks.onRecordProgress(session.bytes);
+          }
+        }
+      };
+      mr.start(2000);
+      return session;
+    }
+
+    const worker = new Worker(new URL('./encoderWorker.ts', import.meta.url), { type: 'module' });
+    session.worker = worker;
+    worker.onmessage = (event) => {
+      const msg = event.data;
+      if (msg?.type === 'recycle') {
+        this.forwardRecycle(this.recordWorklet, msg.left, msg.right);
+        return;
+      }
+      if (msg?.type === 'chunk' && msg.data instanceof ArrayBuffer) {
+        const u8 = new Uint8Array(msg.data);
+        session.pendingRaw.push(u8);
+        session.pendingRawBytes += u8.byteLength;
+        session.bytes += u8.byteLength;
+
+        if (
+          session.pendingRawBytes >= FLUSH_BYTES ||
+          (session.pendingRawBytes > 0 && Date.now() - session.lastFlushTs >= FLUSH_INTERVAL_MS)
+        ) {
+          this.flushPendingRaw(session);
+        }
+
+        if (codec === 'wav' && !session.warnedRam && session.bytes >= WAV_SIZE_WARN) {
+          session.warnedRam = true;
+          this.callbacks.onLog(
+            'warn',
+            'Rekaman WAV sudah melebihi 500 MB. Untuk sesi panjang, gunakan MP3/WebM-Opus atau aktifkan pemisahan file otomatis.',
+          );
+        }
+
+        if (this.activeRecSession === session) {
+          this.callbacks.onRecordProgress(session.bytes);
+        }
+      }
+    };
+    worker.postMessage({
+      type: 'init',
+      format: codec === 'mp3' ? 'mp3' : 'pcm-s16le',
+      inputSampleRate: sampleRate,
+      targetSampleRate: sampleRate,
+      channels,
+      bitrate,
+    });
+    return session;
+  }
+
+  private finalizeRecSession(session: RecSession): Promise<void> {
+    if (session.finalized) return Promise.resolve();
+    session.finalized = true;
+    const durationSec = Math.max(1, (Date.now() - session.startedAt) / 1000);
+    const meta = { sampleRate: session.sampleRate, channels: session.channels };
+
+    const task = (async () => {
+      if (session.mediaRecorder) {
+        const mr = session.mediaRecorder;
+        session.mediaRecorder = null;
+        await new Promise<void>((resolve) => {
+          const timeout = window.setTimeout(resolve, 1500);
+          mr.onstop = () => {
+            clearTimeout(timeout);
+            resolve();
+          };
+          try {
+            if (mr.state !== 'inactive') mr.stop();
+            else {
+              clearTimeout(timeout);
+              resolve();
+            }
+          } catch {
+            clearTimeout(timeout);
+            resolve();
+          }
+        });
+        await session.flushChain;
+        if (session.persistedAny) {
+          const tail = session.mediaChunks.length > 0 ? new Blob(session.mediaChunks) : null;
+          session.mediaChunks = [];
+          this.callbacks.onRecordFinalized(tail, session.codec, durationSec, session.id, meta);
+          return;
+        }
+        const blob = new Blob(session.mediaChunks, { type: 'audio/webm;codecs=opus' });
+        session.mediaChunks = [];
+        this.callbacks.onRecordFinalized(blob, session.codec, durationSec, undefined, meta);
+        return;
+      }
+
+      if (session.worker) {
+        const worker = session.worker;
+        session.worker = null;
+        await new Promise<void>((resolve) => {
+          const timeout = window.setTimeout(resolve, 1000);
+          const prev = worker.onmessage;
+          worker.onmessage = (ev) => {
+            prev?.call(worker, ev);
+            if (ev.data?.type === 'flushed') {
+              clearTimeout(timeout);
+              resolve();
+            }
+          };
+          try {
+            worker.postMessage({ type: 'flush' });
+          } catch {
+            clearTimeout(timeout);
+            resolve();
+          }
+        });
+        worker.terminate();
+      }
+
+      this.flushPendingRaw(session);
+      await session.flushChain;
+
+      if (session.persistedAny) {
+        const tail = session.chunks.length > 0 ? new Blob(session.chunks) : null;
+        session.chunks = [];
+        this.callbacks.onRecordFinalized(tail, session.codec, durationSec, session.id, meta);
+        return;
+      }
+
+      const blob =
+        session.codec === 'wav'
+          ? buildWavBlob(session.chunks, session.sampleRate, session.channels)
+          : new Blob(session.chunks, { type: 'audio/mpeg' });
+      session.chunks = [];
+      this.callbacks.onRecordFinalized(blob, session.codec, durationSec, undefined, meta);
+    })().finally(() => {
+      this.pendingRecFinalizations.delete(task);
+    });
+
+    this.pendingRecFinalizations.add(task);
+    return task;
+  }
+
+  startRecording(codec: RecCodec, bitrate: number, channels: 1 | 2): void {
+    if (this.isRecording || !this.ctx) return;
+    this.isRecording = true;
+    const session = this.createRecSession(codec, bitrate, channels);
+    this.activeRecSession = session;
+    if (session.worker) {
+      this.recordWorklet?.port.postMessage({ type: 'config', captureEnabled: true });
+    }
+    this.callbacks.onLog(
+      'info',
+      codec === 'webm-opus'
+        ? `Rekaman dimulai (WebM/Opus ${bitrate} kbps).`
+        : `Rekaman dimulai (${codec.toUpperCase()}${codec === 'mp3' ? ` ${bitrate} kbps` : ' 16-bit PCM'}).`,
+    );
+  }
+
+  async stopRecording(): Promise<void> {
+    if (!this.isRecording) return;
+    this.isRecording = false;
+    const session = this.activeRecSession;
+    this.activeRecSession = null;
+    this.recordWorklet?.port.postMessage({ type: 'config', captureEnabled: false });
+    if (session) {
+      await this.finalizeRecSession(session);
+    }
+  }
+
+  async splitRecording(codec: RecCodec, bitrate: number, channels: 1 | 2): Promise<void> {
+    if (!this.isRecording || !this.ctx) return;
+    const prevSession = this.activeRecSession;
+    const nextSession = this.createRecSession(codec, bitrate, channels);
+    // Swap immediately so live PCM keeps flowing into the new file without dropping audio
+    this.activeRecSession = nextSession;
+    if (nextSession.worker) {
+      this.recordWorklet?.port.postMessage({ type: 'config', captureEnabled: true });
+    } else {
+      this.recordWorklet?.port.postMessage({ type: 'config', captureEnabled: false });
+    }
+    this.callbacks.onRecordProgress(0);
+    this.callbacks.onLog('info', 'File rekaman dipisah tanpa jeda dan dilanjutkan ke berkas baru.');
+    if (prevSession) {
+      void this.finalizeRecSession(prevSession);
+    }
+  }
+
+  async dispose(): Promise<void> {
+    await this.stopBroadcast(true);
+    if (this.isRecording) await this.stopRecording();
+    if (this.pendingRecFinalizations.size > 0) {
+      await Promise.allSettled([...this.pendingRecFinalizations]);
+    }
+    this.stopAllSoundboardPads();
+    this.decodedPadCache.clear();
+    this.primaryStream?.getTracks().forEach((t) => t.stop());
+    this.secondaryStream?.getTracks().forEach((t) => t.stop());
+    if (this.deckObjectUrl) URL.revokeObjectURL(this.deckObjectUrl);
+    if (this.ctx && this.ctx.state !== 'closed') {
+      await this.ctx.close().catch(() => {});
+    }
+    this.ctx = null;
+    this.initialized = false;
+  }
+}
