@@ -25,6 +25,7 @@ export function DspTab({
   const grTextRef = useRef<HTMLSpanElement | null>(null);
   const [savingPreset, setSavingPreset] = useState(false);
   const [presetNameDraft, setPresetNameDraft] = useState('');
+  const [presetError, setPresetError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!dsp.compressorEnabled) return;
@@ -96,7 +97,14 @@ export function DspTab({
   const handleSaveCustomPreset = () => {
     const clean = presetNameDraft.trim().slice(0, 40);
     if (!clean) return;
-    const existing = customPresets.find((p) => p.name.toLowerCase() === clean.toLowerCase());
+    const lower = clean.toLowerCase();
+    const collidesBuiltin = Object.keys(EQ_PRESETS).some((k) => k.toLowerCase() === lower);
+    if (collidesBuiltin || lower === 'kustom') {
+      setPresetError('Nama ini dipakai preset bawaan. Gunakan nama lain.');
+      return;
+    }
+    setPresetError(null);
+    const existing = customPresets.find((p) => p.name.toLowerCase() === lower);
     const gains = dsp.eqGains.slice(0, 10).map((g) => Math.max(-15, Math.min(15, g)));
     let next: CustomEqPreset[];
     if (existing) {
@@ -211,6 +219,7 @@ export function DspTab({
               type="button"
               onClick={() => {
                 setSavingPreset((v) => !v);
+                setPresetError(null);
                 setPresetNameDraft(activeCustomPreset ? activeCustomPreset.name : '');
               }}
               aria-label="Simpan preset equalizer"
@@ -242,36 +251,52 @@ export function DspTab({
         </div>
 
         {savingPreset && (
-          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-white/[0.08] bg-[#101215] p-3">
-            <StudioInput
-              type="text"
-              autoFocus
-              maxLength={40}
-              value={presetNameDraft}
-              onChange={(e) => setPresetNameDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') handleSaveCustomPreset();
-                if (e.key === 'Escape') setSavingPreset(false);
-              }}
-              placeholder="Nama preset (mis. Podcast Malam)"
-              aria-label="Nama preset equalizer baru"
-              className="!min-h-[38px] flex-1 min-w-[180px] text-xs"
-            />
-            <button
-              type="button"
-              disabled={!presetNameDraft.trim()}
-              onClick={handleSaveCustomPreset}
-              className="min-h-[38px] rounded-xl bg-[#E5483F] px-3.5 text-xs font-semibold text-white hover:bg-[#d13b33] disabled:opacity-45 whitespace-nowrap"
-            >
-              Simpan
-            </button>
-            <button
-              type="button"
-              onClick={() => setSavingPreset(false)}
-              className="min-h-[38px] rounded-xl px-3 text-xs text-[#9CA3AF] hover:text-white whitespace-nowrap"
-            >
-              Batal
-            </button>
+          <div className="space-y-2 rounded-xl border border-white/[0.08] bg-[#101215] p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <StudioInput
+                type="text"
+                autoFocus
+                maxLength={40}
+                value={presetNameDraft}
+                onChange={(e) => {
+                  setPresetError(null);
+                  setPresetNameDraft(e.target.value);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') handleSaveCustomPreset();
+                  if (e.key === 'Escape') {
+                    setPresetError(null);
+                    setSavingPreset(false);
+                  }
+                }}
+                placeholder="Nama preset (mis. Podcast Malam)"
+                aria-label="Nama preset equalizer baru"
+                className="!min-h-[38px] flex-1 min-w-[180px] text-xs"
+              />
+              <button
+                type="button"
+                disabled={!presetNameDraft.trim()}
+                onClick={handleSaveCustomPreset}
+                className="min-h-[38px] rounded-xl bg-[#E5483F] px-3.5 text-xs font-semibold text-white hover:bg-[#d13b33] disabled:opacity-45 whitespace-nowrap"
+              >
+                Simpan
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPresetError(null);
+                  setSavingPreset(false);
+                }}
+                className="min-h-[38px] rounded-xl px-3 text-xs text-[#9CA3AF] hover:text-white whitespace-nowrap"
+              >
+                Batal
+              </button>
+            </div>
+            {presetError && (
+              <p role="alert" className="text-xs text-[#FCA5A5]">
+                {presetError}
+              </p>
+            )}
           </div>
         )}
 

@@ -54,14 +54,28 @@ export function VuMeter({
     let clipUntilL = 0;
     let clipUntilR = 0;
     let cachedWidth = Math.max(200, Math.floor(canvas.getBoundingClientRect().width));
+    let cachedGrad: CanvasGradient | null = null;
+    let cachedGradBarWidth = -1;
+
+    const drawRoundedRect = (x: number, y: number, w: number, h: number, r: number) => {
+      ctx.beginPath();
+      if (typeof ctx.roundRect === 'function') {
+        ctx.roundRect(x, y, w, h, r);
+      } else {
+        ctx.rect(x, y, w, h);
+      }
+      ctx.fill();
+    };
 
     const renderFrame = (now: number, forceText = false) => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const width = cachedWidth;
       const height = 74;
-      if (canvas.width !== width * dpr || canvas.height !== height * dpr) {
-        canvas.width = width * dpr;
-        canvas.height = height * dpr;
+      const targetW = Math.round(width * dpr);
+      const targetH = Math.round(height * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
@@ -103,27 +117,25 @@ export function VuMeter({
             const x = padLeft + i * (segW + gap);
             const segNorm = (i + 1) / SEGMENTS;
             ctx.fillStyle = segmentColor(segNorm, i < litCount);
-            ctx.beginPath();
-            ctx.roundRect(x, row.y, segW, barHeight, 1.5);
-            ctx.fill();
+            drawRoundedRect(x, row.y, segW, barHeight, 1.5);
           }
         } else {
           ctx.fillStyle = 'rgba(255,255,255,0.06)';
-          ctx.beginPath();
-          ctx.roundRect(padLeft, row.y, barWidth, barHeight, 3);
-          ctx.fill();
+          drawRoundedRect(padLeft, row.y, barWidth, barHeight, 3);
 
           if (normPeak > 0) {
-            const grad = ctx.createLinearGradient(padLeft, 0, padLeft + barWidth, 0);
-            grad.addColorStop(0, '#16A34A');
-            grad.addColorStop(0.65, '#22C55E');
-            grad.addColorStop(0.78, '#F59E0B');
-            grad.addColorStop(0.92, '#E5483F');
-            grad.addColorStop(1, '#DC2626');
-            ctx.fillStyle = grad;
-            ctx.beginPath();
-            ctx.roundRect(padLeft, row.y, Math.max(3, normPeak * barWidth), barHeight, 3);
-            ctx.fill();
+            if (!cachedGrad || cachedGradBarWidth !== barWidth) {
+              const grad = ctx.createLinearGradient(padLeft, 0, padLeft + barWidth, 0);
+              grad.addColorStop(0, '#16A34A');
+              grad.addColorStop(0.65, '#22C55E');
+              grad.addColorStop(0.78, '#F59E0B');
+              grad.addColorStop(0.92, '#E5483F');
+              grad.addColorStop(1, '#DC2626');
+              cachedGrad = grad;
+              cachedGradBarWidth = barWidth;
+            }
+            ctx.fillStyle = cachedGrad;
+            drawRoundedRect(padLeft, row.y, Math.max(3, normPeak * barWidth), barHeight, 3);
           }
         }
 

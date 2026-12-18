@@ -48,6 +48,7 @@ export function BroadcastDeck({
   armed,
   masterMuted,
   currentSong,
+  currentRawSong,
   meterRef,
   reconnectCountdown,
   onArmAudio,
@@ -87,6 +88,7 @@ export function BroadcastDeck({
   armed: boolean;
   masterMuted: boolean;
   currentSong: string;
+  currentRawSong?: string;
   meterRef: RefObject<MeterSnapshot>;
   reconnectCountdown: number | null;
   onArmAudio: () => void;
@@ -109,16 +111,25 @@ export function BroadcastDeck({
   playingPadIds?: ReadonlySet<string>;
   onTriggerSoundboardPad?: (padId: string) => void;
 }) {
-  const [songDraft, setSongDraft] = useState(currentSong);
+  const rawSongValue = currentRawSong ?? currentSong;
+  const [songDraft, setSongDraft] = useState(rawSongValue);
   const [confirmStop, setConfirmStop] = useState(false);
   const [confirmRec, setConfirmRec] = useState(false);
 
   useEffect(() => {
-    setSongDraft(currentSong);
-  }, [currentSong]);
+    setSongDraft(rawSongValue);
+  }, [rawSongValue]);
 
   const isLive = connectionState === 'live';
   const isBusy = connectionState === 'connecting' || connectionState === 'reconnecting';
+
+  useEffect(() => {
+    if (!isLive) setConfirmStop(false);
+  }, [isLive]);
+
+  useEffect(() => {
+    if (isRecording) setConfirmRec(false);
+  }, [isRecording]);
 
   const statusText =
     connectionState === 'live'
@@ -150,15 +161,20 @@ export function BroadcastDeck({
   const minBr = path1Policy.allowedBitrates[0] ?? 32;
   const maxBr = path1Policy.allowedBitrates[path1Policy.allowedBitrates.length - 1] ?? 64;
 
+  const isPath1Unavailable =
+    !relayServerConfig.devWorkerConfigured && relayServerConfig.builtinRelayAvailable === false;
+
   const preferredPathSummary =
     activeServer?.type === 'whip'
       ? 'WebRTC WHIP (Langsung)'
       : config.relay.preferredPath === 'path1'
-        ? `${
-            relayServerConfig.devWorkerConfigured
-              ? `Jalur 1 · ${relayServerConfig.devWorkerLabel}`
-              : 'Jalur 1 · Relay Bawaan'
-          }${path1Policy.locked ? ` · ${minBr}–${maxBr} kbps` : ''}`
+        ? isPath1Unavailable
+          ? 'Jalur 1 · Belum tersedia (pilih Jalur 2)'
+          : `${
+              relayServerConfig.devWorkerConfigured
+                ? `Jalur 1 · ${relayServerConfig.devWorkerLabel}`
+                : 'Jalur 1 · Relay Bawaan'
+            }${path1Policy.locked ? ` · ${minBr}–${maxBr} kbps` : ''}`
         : `Jalur 2 · ${config.relay.path2Label || 'Worker Backup'}`;
 
   const codecSummary = isWhip
@@ -382,6 +398,7 @@ export function BroadcastDeck({
             type="button"
             onClick={onToggleMasterMute}
             aria-pressed={masterMuted}
+            aria-label="Bisukan seluruh audio siaran"
             className={`flex min-h-[46px] items-center justify-center gap-2 rounded-xl px-3 text-xs font-semibold border transition-colors whitespace-nowrap ${
               masterMuted
                 ? 'bg-[#261B1B] border-[#E5483F]/45 text-[#FCA5A5]'
@@ -396,7 +413,7 @@ export function BroadcastDeck({
             ) : (
               <>
                 <Mic className="h-3.5 w-3.5 shrink-0" />
-                <span>Bisu Mic</span>
+                <span>Bisu Siaran</span>
               </>
             )}
           </button>

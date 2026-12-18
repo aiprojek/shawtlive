@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { Check, Copy, Download, Lock, RotateCcw, Trash2, Upload } from 'lucide-react';
+import { Check, Copy, Download, Eye, EyeOff, Lock, RotateCcw, Trash2, Upload } from 'lucide-react';
 import { SCREEN_SCALE_OPTIONS } from '../types/broadcast';
 import type {
   LogEntry,
@@ -35,7 +35,7 @@ const MIDI_ACTIONS: Array<{ action: MidiAction; label: string; kind: 'button' | 
   { action: 'startRecord', label: 'Mulai Rekam (terpisah)', kind: 'button' },
   { action: 'stopRecord', label: 'Hentikan Rekam (terpisah)', kind: 'button' },
   { action: 'splitRecord', label: 'Pisah File Rekaman', kind: 'button' },
-  { action: 'toggleMute', label: 'Bisu / Aktifkan Mic', kind: 'button' },
+  { action: 'toggleMute', label: 'Bisu / Aktifkan Siaran', kind: 'button' },
   { action: 'masterGain', label: 'Fader Gain Siaran (CC)', kind: 'fader' },
   { action: 'crossfader', label: 'Crossfader Utama / Sekunder (CC)', kind: 'fader' },
   { action: 'primaryGain', label: 'Gain Input Utama (CC)', kind: 'fader' },
@@ -110,9 +110,14 @@ export function MoreTab({
   const [includeSecrets, setIncludeSecrets] = useState(false);
   const [encryptBackup, setEncryptBackup] = useState(false);
   const [exportPassphrase, setExportPassphrase] = useState('');
+  const [confirmPassphrase, setConfirmPassphrase] = useState('');
+  const [showExportPass, setShowExportPass] = useState(false);
   const [unlockPassphrase, setUnlockPassphrase] = useState('');
   const passphraseTooShort =
     includeSecrets && encryptBackup && exportPassphrase.length < CONFIG_CRYPTO_MIN_PASSPHRASE;
+  const passphraseMismatch =
+    includeSecrets && encryptBackup && exportPassphrase !== confirmPassphrase;
+  const exportBlocked = passphraseTooShort || passphraseMismatch;
   const activeExportPass = includeSecrets && encryptBackup ? exportPassphrase : undefined;
 
   const handleCopyLogs = async () => {
@@ -227,6 +232,8 @@ export function MoreTab({
                 if (!v) {
                   setEncryptBackup(false);
                   setExportPassphrase('');
+                  setConfirmPassphrase('');
+                  setShowExportPass(false);
                 }
               }}
               accent="amber"
@@ -244,32 +251,65 @@ export function MoreTab({
                   checked={encryptBackup}
                   onChange={(v) => {
                     setEncryptBackup(v);
-                    if (!v) setExportPassphrase('');
+                    if (!v) {
+                      setExportPassphrase('');
+                      setConfirmPassphrase('');
+                      setShowExportPass(false);
+                    }
                   }}
                   accent="amber"
                   label="Kunci backup dengan frasa sandi (AES-256)"
                   description="Menghasilkan file .shawtlive.enc terenkripsi (PBKDF2 + AES-256-GCM). Catat frasa sandi Anda — file tidak dapat dibuka jika lupa."
                 />
                 {encryptBackup && (
-                  <div className="space-y-1">
-                    <FieldLabel
-                      htmlFor="export-passphrase"
-                      label="Frasa sandi enkripsi"
-                      value={`Min. ${CONFIG_CRYPTO_MIN_PASSPHRASE} karakter`}
-                    />
-                    <StudioInput
-                      id="export-passphrase"
-                      type="password"
-                      autoComplete="new-password"
-                      value={exportPassphrase}
-                      onChange={(e) => setExportPassphrase(e.target.value)}
-                      placeholder="Masukkan frasa sandi yang kuat"
-                    />
-                    {passphraseTooShort && exportPassphrase.length > 0 && (
-                      <p className="text-[11px] text-[#FCD34D]">
-                        Tambahkan minimal {CONFIG_CRYPTO_MIN_PASSPHRASE - exportPassphrase.length} karakter lagi.
-                      </p>
-                    )}
+                  <div className="space-y-2.5">
+                    <div className="space-y-1">
+                      <FieldLabel
+                        htmlFor="export-passphrase"
+                        label="Frasa sandi enkripsi"
+                        value={`Min. ${CONFIG_CRYPTO_MIN_PASSPHRASE} karakter`}
+                      />
+                      <div className="relative">
+                        <StudioInput
+                          id="export-passphrase"
+                          type={showExportPass ? 'text' : 'password'}
+                          autoComplete="new-password"
+                          value={exportPassphrase}
+                          onChange={(e) => setExportPassphrase(e.target.value)}
+                          placeholder="Masukkan frasa sandi yang kuat"
+                          className="pr-11"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowExportPass((v) => !v)}
+                          aria-label={showExportPass ? 'Sembunyikan frasa sandi' : 'Tampilkan frasa sandi'}
+                          className="absolute right-1 top-1 flex h-[36px] w-[36px] items-center justify-center rounded-lg text-[#9CA3AF] hover:text-white"
+                        >
+                          {showExportPass ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                        </button>
+                      </div>
+                      {passphraseTooShort && exportPassphrase.length > 0 && (
+                        <p className="text-[11px] text-[#FCD34D]">
+                          Tambahkan minimal {CONFIG_CRYPTO_MIN_PASSPHRASE - exportPassphrase.length} karakter lagi.
+                        </p>
+                      )}
+                    </div>
+                    <div className="space-y-1">
+                      <FieldLabel htmlFor="export-passphrase-confirm" label="Konfirmasi frasa sandi" />
+                      <StudioInput
+                        id="export-passphrase-confirm"
+                        type={showExportPass ? 'text' : 'password'}
+                        autoComplete="new-password"
+                        value={confirmPassphrase}
+                        onChange={(e) => setConfirmPassphrase(e.target.value)}
+                        placeholder="Ulangi frasa sandi"
+                      />
+                      {passphraseMismatch && confirmPassphrase.length > 0 && (
+                        <p className="text-[11px] text-[#FCA5A5]">
+                          Konfirmasi frasa sandi belum cocok.
+                        </p>
+                      )}
+                    </div>
                   </div>
                 )}
               </div>
@@ -278,7 +318,7 @@ export function MoreTab({
             <div className="flex flex-wrap gap-2.5">
               <button
                 type="button"
-                disabled={passphraseTooShort}
+                disabled={exportBlocked}
                 onClick={() => onExportJson(includeSecrets, activeExportPass)}
                 className="flex min-h-[44px] items-center gap-2 rounded-xl bg-[#22262E] border border-white/[0.09] px-4 text-xs font-semibold text-[#F3F4F6] hover:bg-[#2B303A] disabled:opacity-45 whitespace-nowrap"
               >
@@ -287,7 +327,7 @@ export function MoreTab({
               </button>
               <button
                 type="button"
-                disabled={passphraseTooShort}
+                disabled={exportBlocked}
                 onClick={() => onExportButtRc(includeSecrets, activeExportPass)}
                 className="flex min-h-[44px] items-center gap-2 rounded-xl bg-[#1A1D22] border border-white/[0.09] px-4 text-xs font-medium text-[#E5E7EB] hover:bg-[#23272F] disabled:opacity-45 whitespace-nowrap"
               >
@@ -297,7 +337,7 @@ export function MoreTab({
               <input
                 ref={importRef}
                 type="file"
-                accept=".buttrc,.ini,.txt,.json,.enc,.shawtlive.enc,*"
+                accept=".buttrc,.ini,.txt,.json,.enc,.shawtlive.enc"
                 className="hidden"
                 onChange={(e) => {
                   const f = e.target.files?.[0];
@@ -405,7 +445,7 @@ export function MoreTab({
 
           <div className="border-t border-white/[0.07] pt-4 text-xs text-[#8B92A0] space-y-1">
             <p className="font-medium text-[#D1D5DB]">Pintasan keyboard</p>
-            <p>Alt + Shift + B (Mulai/Hentikan Siaran) · Alt + Shift + R (Rekam) · Alt + Shift + M (Bisu Mic) · Tahan Spasi (Push-to-Talk saat aktif)</p>
+            <p>Alt + Shift + B (Mulai/Hentikan Siaran) · Alt + Shift + R (Rekam) · Alt + Shift + M (Bisu Siaran) · Tahan Spasi (Push-to-Talk saat aktif)</p>
           </div>
 
           <div className="border-t border-white/[0.07] pt-3">
@@ -439,8 +479,8 @@ export function MoreTab({
               <ToggleSwitch
                 checked={midi.enabled}
                 onChange={(v) => {
+                  if (!v) onStartMidiLearn(null);
                   onChangeMidi({ enabled: v });
-                  if (v) onRefreshMidi();
                 }}
                 label="Aktifkan input MIDI"
               />
@@ -548,7 +588,7 @@ export function MoreTab({
         <div className="space-y-5">
           <SectionHeading
             title="Sertifikat SSL/TLS"
-            description="Berlaku untuk koneksi TLS ke server Icecast/SHOUTcast melalui Relay Bawaan."
+            description="Hanya berlaku untuk Relay Bawaan server Node.js. Jalur Cloudflare Worker dan Cloudflare Pages selalu menerapkan verifikasi TLS standar dan tidak mendukung CA kustom atau sertifikat self-signed."
           />
 
           <ToggleSwitch
@@ -569,11 +609,20 @@ export function MoreTab({
                 onChange={async (e) => {
                   const f = e.target.files?.[0];
                   if (f) {
-                    const txt = await f.text();
-                    if (txt.length > 32_768) {
-                      onNotify?.('Sertifikat CA melebihi batas 32 KB dan dipotong.');
+                    if (f.size > 64 * 1024) {
+                      onNotify?.('Ukuran file sertifikat CA terlalu besar (maks. 64 KB).');
+                      e.target.value = '';
+                      return;
                     }
-                    onChangeTls({ customCaPem: txt.slice(0, 32_768) });
+                    try {
+                      const txt = await f.text();
+                      if (txt.length > 32_768) {
+                        onNotify?.('Sertifikat CA melebihi batas 32 KB dan dipotong.');
+                      }
+                      onChangeTls({ customCaPem: txt.slice(0, 32_768) });
+                    } catch {
+                      onNotify?.('Gagal membaca file sertifikat CA.');
+                    }
                   }
                   e.target.value = '';
                 }}
@@ -589,6 +638,7 @@ export function MoreTab({
             <StudioTextarea
               id="tls-ca"
               rows={6}
+              maxLength={32768}
               value={tls.customCaPem}
               onChange={(e) => onChangeTls({ customCaPem: e.target.value })}
               placeholder="-----BEGIN CERTIFICATE-----"

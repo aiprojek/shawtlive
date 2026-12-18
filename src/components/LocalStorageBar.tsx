@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { HardDrive, ShieldCheck } from 'lucide-react';
 import { formatBytes } from '../utils/config';
 import {
@@ -25,10 +25,18 @@ export function LocalStorageBar({
 }) {
   const [info, setInfo] = useState<LocalStorageInfo | null>(null);
   const [requestingPersist, setRequestingPersist] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const refresh = useCallback(async () => {
     const next = await getLocalStorageInfo(recordingsBytes);
-    setInfo(next);
+    if (mountedRef.current) setInfo(next);
   }, [recordingsBytes]);
 
   const handleRequestPersist = async () => {

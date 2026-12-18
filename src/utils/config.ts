@@ -329,6 +329,9 @@ function sanitizeConfig(raw: unknown, defaults: ShawtConfig): ShawtConfig {
   merged.audio.monitorDeviceId = String(merged.audio.monitorDeviceId ?? 'default').slice(0, 256) || 'default';
   merged.audio.signalThresholdDb = clampNum(merged.audio.signalThresholdDb, -80, 0, -42);
   merged.audio.silenceThresholdDb = clampNum(merged.audio.silenceThresholdDb, -80, 0, -54);
+  if (merged.audio.signalThresholdDb < merged.audio.silenceThresholdDb) {
+    merged.audio.signalThresholdDb = merged.audio.silenceThresholdDb;
+  }
   merged.audio.duckingEnabled = Boolean(merged.audio.duckingEnabled);
   merged.audio.duckingDepthDb = clampNum(merged.audio.duckingDepthDb, -30, -3, -12);
   merged.audio.duckingThresholdDb = clampNum(merged.audio.duckingThresholdDb, -55, -10, -32);
@@ -351,6 +354,13 @@ function sanitizeConfig(raw: unknown, defaults: ShawtConfig): ShawtConfig {
   merged.encoding.vorbisQuality = clampNum(merged.encoding.vorbisQuality, -1, 10, 3);
   merged.encoding.vorbisMinBitrate = Math.round(clampNum(merged.encoding.vorbisMinBitrate, 0, 500, 0));
   merged.encoding.vorbisMaxBitrate = Math.round(clampNum(merged.encoding.vorbisMaxBitrate, 0, 500, 0));
+  if (
+    merged.encoding.vorbisMinBitrate > 0 &&
+    merged.encoding.vorbisMaxBitrate > 0 &&
+    merged.encoding.vorbisMaxBitrate < merged.encoding.vorbisMinBitrate
+  ) {
+    merged.encoding.vorbisMaxBitrate = merged.encoding.vorbisMinBitrate;
+  }
   merged.encoding.opusApp = (VALID_OPUS_APP.has(merged.encoding.opusApp)
     ? merged.encoding.opusApp
     : 'audio') as ShawtConfig['encoding']['opusApp'];
@@ -1033,7 +1043,20 @@ export function importButtRcOrJson(text: string): ShawtConfig {
         routing: (extAudio.routing || defaults.audio.routing) as ChannelRouting,
         sampleRate: parseNumIni(audio.samplerate, undefined, 44100) as ShawtConfig['audio']['sampleRate'],
         channels: parseNumIni(audio.channel, undefined, defaults.audio.channels) === 1 ? 1 : 2,
-        bufferSize: parseNumIni(extAudio.buffer_size, undefined, defaults.audio.bufferSize) as ShawtConfig['audio']['bufferSize'],
+        bufferSize: (() => {
+          const explicit = parseNumIni(extAudio.buffer_size, undefined, NaN);
+          if (Number.isFinite(explicit)) return explicit as ShawtConfig['audio']['bufferSize'];
+          const bufMs = parseNumIni(audio.buffer_ms, undefined, NaN);
+          if (!Number.isFinite(bufMs) || bufMs <= 0) return defaults.audio.bufferSize;
+          const sr = parseNumIni(audio.samplerate, undefined, 44100);
+          const targetSamples = (bufMs / 1000) * sr;
+          const choices = [256, 512, 1024, 2048, 4096] as const;
+          let best: (typeof choices)[number] = choices[0];
+          for (const c of choices) {
+            if (Math.abs(c - targetSamples) < Math.abs(best - targetSamples)) best = c;
+          }
+          return best;
+        })(),
         echoCancellation: parseBoolIni(extAudio.echo_cancellation, undefined, defaults.audio.echoCancellation),
         noiseSuppression: parseBoolIni(extAudio.noise_suppression, undefined, defaults.audio.noiseSuppression),
         autoGainControl: parseBoolIni(extAudio.auto_gain_control, undefined, defaults.audio.autoGainControl),

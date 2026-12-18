@@ -262,6 +262,7 @@ export interface RelayServerConfig {
   devWorkerRequiresAuth: boolean;
   devWorkers?: DevWorkerInfo[];
   builtinRelayDisabled?: boolean;
+  builtinRelayAvailable?: boolean;
   path1Policy: RelayPolicy;
   builtInRelay: {
     active: number;

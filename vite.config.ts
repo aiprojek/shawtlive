@@ -57,7 +57,7 @@ export default defineConfig(() => {
         workbox: {
           // Precache all app bundles, lazy chunks, encoder worker (lamejs), AudioWorklet,
           // self-hosted woff2 fonts, CSS, HTML, and icons into sw.js for complete offline launch.
-          globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,woff,woff2,wasm,webmanifest}'],
+          globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,woff2,wasm,webmanifest}'],
           globIgnores: ['**/src/assets/images/**'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           cleanupOutdatedCaches: true,
@@ -80,12 +80,21 @@ export default defineConfig(() => {
                 cacheableResponse: {
                   statuses: [200],
                 },
+                plugins: [
+                  {
+                    cacheWillUpdate: async ({ response }) => {
+                      if (!response || response.status !== 200) return null;
+                      const ct = (response.headers.get('content-type') || '').toLowerCase();
+                      return ct.includes('application/json') ? response : null;
+                    },
+                  },
+                ],
               },
             },
           ],
         },
         devOptions: {
-          enabled: true,
+          enabled: false,
           type: 'module',
           navigateFallback: 'index.html',
           suppressWarnings: true,
@@ -113,7 +122,15 @@ export default defineConfig(() => {
     // Pre-bundle pre-installed React hook libraries at boot so lazy discovery
     // with HMR disabled cannot split React across mismatched .vite/deps hashes.
     optimizeDeps: {
-      include: ['react', 'react-dom', 'react-dom/client', 'lucide-react'],
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'lucide-react',
+        'dexie',
+        'workbox-window',
+        '@breezystack/lamejs',
+      ],
     },
     resolve: {
       dedupe: ['react', 'react-dom'],
@@ -122,6 +139,7 @@ export default defineConfig(() => {
       },
     },
     server: {
+      allowedHosts: ['.run.app', 'localhost', '127.0.0.1'],
       // HMR is disabled in AI Studio via DISABLE_HMR env var.
       // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',

@@ -20,6 +20,7 @@ import type {
   TlsSettings,
 } from '../types/broadcast';
 import { dbToLinear, linearToDb } from '../utils/config';
+import { fetchWithTimeout } from '../utils/fetchWithTimeout';
 import { buildWavBlob } from './wavEncoder';
 import { WhipPublisher } from './whipClient';
 
@@ -59,6 +60,8 @@ export interface EngineCallbacks {
   onDeckTrackLoaded?: (name: string) => void;
   onDeckTrackName?: (name: string) => void;
   onDeckTrackEnded?: () => void;
+  onDisplayCaptureEnded?: () => void;
+  onRecordError?: (message: string) => void;
 }
 
 interface RecSession {
@@ -93,9 +96,21 @@ export interface StreamStartArgs {
   tls: TlsSettings;
 }
 
+export function isWebmRecordingSupported(): boolean {
+  if (typeof MediaRecorder === 'undefined' || typeof MediaRecorder.isTypeSupported !== 'function') {
+    return false;
+  }
+  return (
+    MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ||
+    MediaRecorder.isTypeSupported('audio/webm')
+  );
+}
+
 function normalizeWsUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
-  const base = trimmed.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
+  if (!trimmed) return '';
+  let base = trimmed.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
+  if (!/^wss?:\/\//i.test(base)) base = `wss://${base}`;
   return base.endsWith('/ws') ? base : `${base}/ws`;
 }
 
@@ -124,12 +139,15 @@ export class ShawtAudioEngine {
   private primaryAnalyserBuf = new Float32Array(256);
 
   private secondaryStream: MediaStream | null = null;
+  private secondaryStreamKind: 'device' | 'display' | null = null;
+  private secondaryDeviceId = '';
   private secondarySource: MediaStreamAudioSourceNode | null = null;
   private secondaryGain: GainNode | null = null;
   private secondaryCrossGain: GainNode | null = null;
   private secondaryDuckGain: GainNode | null = null;
   private soundboardGain: GainNode | null = null;
   private activePadSources = new Map<string, AudioBufferSourceNode>();
+  private padPlayGen = new Map<string, number>();
   private decodedPadCache = new Map<string, { size: number; updatedAt: number; buffer: AudioBuffer }>();
   private secondaryOsc: OscillatorNode | null = null;
   private deckAudioEl: HTMLAudioElement | null = null;
@@ -159,6 +177,7 @@ export class ShawtAudioEngine {
   private monitorGain: GainNode | null = null;
   private monitorDest: MediaStreamAudioDestinationNode | null = null;
   private monitorAudioEl: HTMLAudioElement | null = null;
+  private activeMonitorSinkId = 'default';
 
   private streamWorklet: AudioWorkletNode | null = null;
   private recordWorklet: AudioWorkletNode | null = null;
@@ -181,6 +200,8 @@ export class ShawtAudioEngine {
   private lastBytesEmitTs = 0;
   private bytesSent = 0;
   private isStreaming = false;
+  private broadcastAttemptId = 0;
+  private activeStreamEngine: 'client-mp3' | 'server-ffmpeg' = 'client-mp3';
   private masterMuted = false;
 
   // Talkover / Auto-Ducking / PTT / Soundboard
@@ -197,6 +218,8 @@ export class ShawtAudioEngine {
   // Recording state
   private isRecording = false;
   private activeRecSession: RecSession | null = null;
+  private drainingRecWorker: Worker | null = null;
+  private recordFlushResolvers: Array<() => void> = [];
   private pendingRecFinalizations: Set<Promise<void>> = new Set();
 
   // Metering & silence/signal tracking
@@ -241,10 +264,18 @@ export class ShawtAudioEngine {
   async ensureInitialized(config: ShawtConfig, requestMic = true): Promise<void> {
     if (!this.ctx || this.ctx.state === 'closed') {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx({
-        latencyHint: 'interactive',
-        sampleRate: config.audio.sampleRate,
-      });
+      try {
+        this.ctx = new AudioCtx({
+          latencyHint: 'interactive',
+          sampleRate: config.audio.sampleRate,
+        });
+      } catch {
+        this.ctx = new AudioCtx({ latencyHint: 'interactive' });
+        this.callbacks.onLog(
+          'info',
+          `Perangkat tidak mendukung ${config.audio.sampleRate} Hz secara langsung; menggunakan ${this.ctx.sampleRate} Hz bawaan perangkat.`,
+        );
+      }
       this.workletLoaded = false;
     }
 
@@ -380,7 +411,7 @@ export class ShawtAudioEngine {
     this.monitorGain.connect(this.monitorDest);
 
     this.monitorAudioEl = document.createElement('audio');
-    this.monitorAudioEl.autoplay = true;
+    this.monitorAudioEl.autoplay = false;
     this.monitorAudioEl.srcObject = this.monitorDest.stream;
 
     // Record branch
@@ -478,13 +509,19 @@ export class ShawtAudioEngine {
         this.secondarySource = null;
       }
       if (this.secondaryStream) {
-        this.secondaryStream.getTracks().forEach((t) => t.stop());
+        this.secondaryStream.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
         this.secondaryStream = null;
       }
+      this.secondaryStreamKind = null;
+      this.secondaryDeviceId = '';
     };
 
     if (audio.secondaryMode !== 'tone') stopTone();
     if (audio.secondaryMode !== 'device' && audio.secondaryMode !== 'display') stopSecStream();
+    if (audio.secondaryMode === 'display' && this.secondaryStreamKind === 'device') stopSecStream();
     if (audio.secondaryMode !== 'file' && this.deckAudioEl && !this.deckAudioEl.paused) {
       this.deckAudioEl.pause();
     }
@@ -501,16 +538,22 @@ export class ShawtAudioEngine {
         this.secondaryOsc.frequency.setTargetAtTime(audio.toneFreqHz, this.ctx.currentTime, 0.02);
       }
     } else if (audio.secondaryMode === 'device') {
-      if (!this.secondaryStream) {
+      const desiredId = audio.secondaryDeviceId || '';
+      const needsSwitch =
+        !this.secondaryStream ||
+        this.secondaryStreamKind !== 'device' ||
+        this.secondaryDeviceId !== desiredId;
+      if (needsSwitch) {
+        stopSecStream();
         try {
           const c: MediaTrackConstraints = {
             echoCancellation: false,
             noiseSuppression: false,
             autoGainControl: false,
           };
-          const hasSpecificSec = Boolean(audio.secondaryDeviceId && audio.secondaryDeviceId !== 'default');
+          const hasSpecificSec = Boolean(desiredId && desiredId !== 'default');
           if (hasSpecificSec) {
-            c.deviceId = { exact: audio.secondaryDeviceId };
+            c.deviceId = { exact: desiredId };
           }
           let s: MediaStream;
           try {
@@ -526,7 +569,13 @@ export class ShawtAudioEngine {
               throw innerErr;
             }
           }
+          if (!this.ctx || !this.secondaryGain) {
+            s.getTracks().forEach((t) => t.stop());
+            return;
+          }
           this.secondaryStream = s;
+          this.secondaryStreamKind = 'device';
+          this.secondaryDeviceId = desiredId;
           this.secondarySource = this.ctx.createMediaStreamSource(s);
           this.secondarySource.connect(this.secondaryGain);
           this.callbacks.onLog('info', 'Input audio sekunder terhubung.');
@@ -543,15 +592,44 @@ export class ShawtAudioEngine {
       const stream = await navigator.mediaDevices.getDisplayMedia({ audio: true, video: true });
       // Hentikan track video agar hemat CPU/baterai, simpan audio saja
       stream.getVideoTracks().forEach((t) => t.stop());
-      if (stream.getAudioTracks().length === 0) {
+      const audioTracks = stream.getAudioTracks();
+      if (audioTracks.length === 0) {
         this.callbacks.onLog('warn', 'Tab/layar yang dipilih tidak menyertakan audio.');
         return false;
       }
-      if (this.secondarySource) this.secondarySource.disconnect();
-      if (this.secondaryStream) this.secondaryStream.getTracks().forEach((t) => t.stop());
+      if (this.secondarySource) {
+        try { this.secondarySource.disconnect(); } catch {}
+        this.secondarySource = null;
+      }
+      if (this.secondaryStream) {
+        this.secondaryStream.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
+      }
       this.secondaryStream = stream;
+      this.secondaryStreamKind = 'display';
+      this.secondaryDeviceId = '';
       this.secondarySource = this.ctx.createMediaStreamSource(stream);
       this.secondarySource.connect(this.secondaryGain);
+      const handleEnded = () => {
+        if (this.secondaryStream !== stream) return;
+        if (this.secondarySource) {
+          try { this.secondarySource.disconnect(); } catch {}
+          this.secondarySource = null;
+        }
+        stream.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
+        this.secondaryStream = null;
+        this.secondaryStreamKind = null;
+        this.callbacks.onLog('info', 'Berbagi audio tab / sistem dihentikan.');
+        this.callbacks.onDisplayCaptureEnded?.();
+      };
+      audioTracks.forEach((t) => {
+        t.onended = handleEnded;
+      });
       this.callbacks.onLog('success', 'Audio tab / sistem terhubung ke input sekunder.');
       return true;
     } catch {
@@ -575,6 +653,11 @@ export class ShawtAudioEngine {
       el.addEventListener('ended', () => {
         this.callbacks.onDeckTrackEnded?.();
       });
+      el.addEventListener('error', () => {
+        if (!el.getAttribute('src')) return;
+        const label = this.deckTrackName || 'file audio';
+        this.callbacks.onLog('warn', `Gagal memutar "${label}" di Web Deck. File mungkin rusak atau formatnya tidak didukung browser.`);
+      });
       this.deckAudioEl = el;
       this.deckSource = this.ctx.createMediaElementSource(el);
       this.deckSource.connect(this.secondaryGain);
@@ -594,6 +677,20 @@ export class ShawtAudioEngine {
     if (autoPlay) {
       this.deckAudioEl.play().catch(() => {});
     }
+  }
+
+  clearDeckObjectUrl(): void {
+    if (this.deckAudioEl) {
+      try { this.deckAudioEl.pause(); } catch {}
+      this.deckAudioEl.removeAttribute('src');
+      this.deckAudioEl.load();
+    }
+    if (this.deckObjectUrl) {
+      URL.revokeObjectURL(this.deckObjectUrl);
+      this.deckObjectUrl = null;
+    }
+    this.deckTrackName = '';
+    this.lastEmittedDeckTrack = '';
   }
 
   applyAudioSettings(audio: AudioSettings): void {
@@ -647,11 +744,17 @@ export class ShawtAudioEngine {
     if (this.monitorGain) {
       this.monitorGain.gain.setTargetAtTime(audio.monitorEnabled ? dbToLinear(audio.monitorGainDb) : 0, t, 0.02);
     }
-    if (this.monitorAudioEl && audio.monitorEnabled) {
-      this.monitorAudioEl.play().catch(() => {});
-      const elWithSink = this.monitorAudioEl as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
-      if (elWithSink.setSinkId && audio.monitorDeviceId && audio.monitorDeviceId !== 'default') {
-        elWithSink.setSinkId(audio.monitorDeviceId).catch(() => {});
+    if (this.monitorAudioEl) {
+      if (audio.monitorEnabled) {
+        const elWithSink = this.monitorAudioEl as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
+        const desiredSink = audio.monitorDeviceId || 'default';
+        if (elWithSink.setSinkId && desiredSink !== this.activeMonitorSinkId) {
+          this.activeMonitorSinkId = desiredSink;
+          elWithSink.setSinkId(desiredSink === 'default' ? '' : desiredSink).catch(() => {});
+        }
+        this.monitorAudioEl.play().catch(() => {});
+      } else if (!this.monitorAudioEl.paused) {
+        this.monitorAudioEl.pause();
       }
     }
     this.streamWorklet?.port.postMessage({
@@ -785,10 +888,12 @@ export class ShawtAudioEngine {
     onEnded?: () => void,
   ): Promise<boolean> {
     if (!this.ctx || !this.soundboardGain) return false;
+    this.stopSoundboardPad(id);
+    const gen = this.padPlayGen.get(id) ?? 0;
     if (this.ctx.state === 'suspended') {
       await this.ctx.resume().catch(() => {});
     }
-    this.stopSoundboardPad(id);
+    if (!this.ctx || !this.soundboardGain || this.padPlayGen.get(id) !== gen) return false;
     try {
       const cached = this.decodedPadCache.get(id);
       let buffer: AudioBuffer;
@@ -796,7 +901,9 @@ export class ShawtAudioEngine {
         buffer = cached.buffer;
       } else {
         const arr = await blob.arrayBuffer();
+        if (!this.ctx || this.padPlayGen.get(id) !== gen) return false;
         buffer = await this.ctx.decodeAudioData(arr.slice(0));
+        if (!this.ctx || !this.soundboardGain || this.padPlayGen.get(id) !== gen) return false;
         this.decodedPadCache.set(id, { size: blob.size, updatedAt, buffer });
       }
       const src = this.ctx.createBufferSource();
@@ -812,6 +919,7 @@ export class ShawtAudioEngine {
       src.start(0);
       return true;
     } catch {
+      if (this.padPlayGen.get(id) !== gen) return false;
       this.callbacks.onLog('error', 'Gagal memutar file audio soundboard. Pastikan format didukung browser.');
       onEnded?.();
       return false;
@@ -819,6 +927,7 @@ export class ShawtAudioEngine {
   }
 
   stopSoundboardPad(id: string): void {
+    this.padPlayGen.set(id, (this.padPlayGen.get(id) ?? 0) + 1);
     const src = this.activePadSources.get(id);
     if (!src) return;
     this.activePadSources.delete(id);
@@ -836,7 +945,7 @@ export class ShawtAudioEngine {
   }
 
   stopAllSoundboardPads(): void {
-    for (const id of [...this.activePadSources.keys()]) {
+    for (const id of new Set([...this.activePadSources.keys(), ...this.padPlayGen.keys()])) {
       this.stopSoundboardPad(id);
     }
   }
@@ -844,6 +953,11 @@ export class ShawtAudioEngine {
   evictSoundboardCache(id: string): void {
     this.stopSoundboardPad(id);
     this.decodedPadCache.delete(id);
+  }
+
+  resetSignalCounters(): void {
+    this.signalSec = 0;
+    this.silenceSec = 0;
   }
 
   private handleStreamWorkletMessage(msg: {
@@ -923,8 +1037,16 @@ export class ShawtAudioEngine {
     left?: Float32Array;
     right?: Float32Array;
   }): void {
+    if (msg.type === 'flushed') {
+      const resolvers = this.recordFlushResolvers.splice(0, this.recordFlushResolvers.length);
+      for (const fn of resolvers) fn();
+      return;
+    }
     if (msg.type === 'pcm' && msg.left && msg.right) {
-      const worker = this.isRecording ? this.activeRecSession?.worker : null;
+      const worker =
+        this.isRecording && this.activeRecSession?.worker
+          ? this.activeRecSession.worker
+          : this.drainingRecWorker;
       if (worker) {
         worker.postMessage(
           { type: 'pcm', left: msg.left, right: msg.right },
@@ -951,11 +1073,12 @@ export class ShawtAudioEngine {
 
   async startBroadcast(args: StreamStartArgs): Promise<void> {
     await this.stopBroadcast(true);
+    const attemptId = ++this.broadcastAttemptId;
     this.bytesSent = 0;
     const { server } = args;
 
     if (server.type === 'whip') {
-      await this.startWhip(args);
+      await this.startWhip(args, attemptId);
       return;
     }
 
@@ -970,19 +1093,20 @@ export class ShawtAudioEngine {
       Boolean(args.relay.path2Url.trim());
 
     try {
-      await this.connectViaRelay(args, preferred);
+      await this.connectViaRelay(args, preferred, attemptId);
     } catch (err) {
+      if (this.broadcastAttemptId !== attemptId) return;
       const code = (err as { code?: string })?.code;
       if (canFailover && isRelayFailoverError(code)) {
         this.callbacks.onLog('warn', 'Jalur 1 penuh atau tidak merespons. Otomatis beralih ke Jalur 2 (Backup)...');
-        await this.connectViaRelay(args, 'path2');
+        await this.connectViaRelay(args, 'path2', attemptId);
         return;
       }
       throw err;
     }
   }
 
-  private async startWhip(args: StreamStartArgs): Promise<void> {
+  private async startWhip(args: StreamStartArgs, attemptId: number): Promise<void> {
     if (!this.whipDest) throw new Error('Audio engine belum siap.');
     this.callbacks.onStreamState({
       status: 'connecting',
@@ -1009,13 +1133,26 @@ export class ShawtAudioEngine {
             }
           : undefined,
         onStateChange: (st) => {
+          if (this.whip !== whip || this.broadcastAttemptId !== attemptId) return;
           if (st === 'failed' || st === 'disconnected') {
             this.isStreaming = false;
+            if (this.whipStatsTimer !== null) {
+              clearInterval(this.whipStatsTimer);
+              this.whipStatsTimer = null;
+            }
+            if (st === 'failed') {
+              this.whip = null;
+              void whip.stop();
+            }
             this.callbacks.onLog('error', `Koneksi WebRTC WHIP terputus (${st}).`);
             this.callbacks.onStreamState({ status: 'error', error: 'Koneksi WebRTC WHIP terputus.' });
           }
         },
       });
+      if (this.broadcastAttemptId !== attemptId || this.whip !== whip) {
+        await whip.stop();
+        return;
+      }
       this.isStreaming = true;
       this.callbacks.onLog('success', 'Terhubung ke WebRTC WHIP (latensi rendah).');
       this.callbacks.onStreamState({
@@ -1027,8 +1164,9 @@ export class ShawtAudioEngine {
         error: null,
       });
       this.whipStatsTimer = window.setInterval(async () => {
-        if (!this.whip) return;
-        const s = await this.whip.getStatsSummary();
+        if (!this.isStreaming || this.whip !== whip || this.broadcastAttemptId !== attemptId) return;
+        const s = await whip.getStatsSummary();
+        if (!this.isStreaming || this.whip !== whip || this.broadcastAttemptId !== attemptId) return;
         this.bytesSent = s.bytesSent;
         this.callbacks.onStreamState({
           status: 'live',
@@ -1040,7 +1178,8 @@ export class ShawtAudioEngine {
       }, 1500);
     } catch (err) {
       await whip.stop();
-      this.whip = null;
+      if (this.whip === whip) this.whip = null;
+      if (this.broadcastAttemptId !== attemptId) return;
       const msg = err instanceof Error ? err.message : 'Gagal terhubung ke WHIP.';
       this.callbacks.onStreamState({ status: 'error', error: msg });
       throw err;
@@ -1050,13 +1189,23 @@ export class ShawtAudioEngine {
   private async fetchDevWorkerTicket(worker: DevWorkerInfo): Promise<string> {
     if (!worker.requiresAuth) return '';
     try {
-      const res = await fetch('/api/relay/dev-ticket', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ index: worker.index }),
-      });
+      const res = await fetchWithTimeout(
+        '/api/relay/dev-ticket',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ index: worker.index }),
+        },
+        8_000,
+      );
       if (!res.ok) {
         const e = new Error(`Gagal memperoleh tiket akses ${worker.label}.`) as Error & { code?: string };
+        e.code = 'RELAY_UNREACHABLE';
+        throw e;
+      }
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        const e = new Error(`Respons tiket akses ${worker.label} tidak valid.`) as Error & { code?: string };
         e.code = 'RELAY_UNREACHABLE';
         throw e;
       }
@@ -1070,7 +1219,11 @@ export class ShawtAudioEngine {
     }
   }
 
-  private async connectViaRelay(args: StreamStartArgs, pathChoice: RelayPathChoice): Promise<void> {
+  private async connectViaRelay(
+    args: StreamStartArgs,
+    pathChoice: RelayPathChoice,
+    attemptId: number,
+  ): Promise<void> {
     const { relay, relayServerConfig } = args;
 
     if (pathChoice === 'path2') {
@@ -1083,6 +1236,7 @@ export class ShawtAudioEngine {
         workerToken: relay.path2Token.trim(),
         pathLabel: relay.path2Label.trim() || 'Jalur 2 (Backup)',
         isCloudflareWorker: true,
+        attemptId,
       });
       return;
     }
@@ -1102,8 +1256,10 @@ export class ShawtAudioEngine {
           : [];
 
     if (devWorkers.length === 0) {
-      if (relayServerConfig.builtinRelayDisabled) {
-        const e = new Error('Relay bawaan dinonaktifkan oleh administrator. Gunakan Jalur 2 (Worker pribadi).') as Error & { code?: string };
+      if (relayServerConfig.builtinRelayDisabled || relayServerConfig.builtinRelayAvailable === false) {
+        const e = new Error(
+          'Jalur 1 belum aktif pada hosting ini. Konfigurasikan DEV_WORKER_URL atau gunakan Jalur 2 (Worker pribadi).',
+        ) as Error & { code?: string };
         e.code = 'RELAY_UNREACHABLE';
         throw e;
       }
@@ -1114,25 +1270,30 @@ export class ShawtAudioEngine {
         workerToken: '',
         pathLabel: 'Jalur 1 (Relay Bawaan)',
         isCloudflareWorker: false,
+        attemptId,
       });
       return;
     }
 
     let lastErr: unknown = null;
     for (let i = 0; i < devWorkers.length; i += 1) {
+      if (this.broadcastAttemptId !== attemptId) return;
       const worker = devWorkers[i];
       const label = worker.label || `Jalur 1 (${i === 0 ? 'Utama' : `Cadangan ${i}`})`;
       try {
         const workerToken = await this.fetchDevWorkerTicket(worker);
+        if (this.broadcastAttemptId !== attemptId) return;
         await this.connectSingleRelayEndpoint(args, {
           pathChoice: 'path1',
           wsUrl: worker.wsUrl,
           workerToken,
           pathLabel: label,
           isCloudflareWorker: true,
+          attemptId,
         });
         return;
       } catch (err) {
+        if (this.broadcastAttemptId !== attemptId) return;
         lastErr = err;
         const code = (err as { code?: string })?.code;
         const next = devWorkers[i + 1];
@@ -1155,8 +1316,10 @@ export class ShawtAudioEngine {
       workerToken: string;
       pathLabel: string;
       isCloudflareWorker: boolean;
+      attemptId: number;
     },
   ): Promise<void> {
+    if (this.broadcastAttemptId !== target.attemptId) return;
     const { server, streamInfo, audio, encoding, relayServerConfig, tls } = args;
     const { pathChoice, wsUrl, workerToken, pathLabel, isCloudflareWorker } = target;
 
@@ -1190,7 +1353,7 @@ export class ShawtAudioEngine {
       if (adjusted) {
         this.callbacks.onLog(
           'info',
-          `Profil aman Jalur 1 diterapkan: MP3 ${eff.bitrate} kbps CBR · 44.1 kHz · Mono · buffer 4096 (pengaturan pribadi Anda tetap tersimpan untuk Jalur 2).`,
+          `Profil aman Jalur 1 diterapkan: MP3 ${eff.bitrate} kbps ${eff.bitrateMode.toUpperCase()} · ${(eff.sampleRate / 1000).toFixed(1)} kHz · ${eff.channels === 1 ? 'Mono' : 'Stereo'} · buffer ${eff.bufferSize} (pengaturan pribadi Anda tetap tersimpan untuk Jalur 2).`,
         );
       }
     } else if (isCloudflareWorker && encoding.engine === 'server-ffmpeg') {
@@ -1234,8 +1397,12 @@ export class ShawtAudioEngine {
             password: server.password,
             shoutcastSid: server.shoutcastSid,
             tls: server.tls,
-            rejectUnauthorized: !tls.ignoreCertErrors,
-            customCa: tls.customCaPem || undefined,
+            ...(!isCloudflareWorker
+              ? {
+                  rejectUnauthorized: !tls.ignoreCertErrors,
+                  customCa: tls.customCaPem || undefined,
+                }
+              : {}),
             streamInfo,
             encoding: {
               ...encoding,
@@ -1262,6 +1429,7 @@ export class ShawtAudioEngine {
         if (msg.type === 'connected') {
           clearTimeout(connectTimeout);
           settled = true;
+          this.activeStreamEngine = eff.engine;
           this.configuredBufferSize = audio.bufferSize;
           this.startStreamWorker(eff);
           this.isStreaming = true;
@@ -1292,15 +1460,21 @@ export class ShawtAudioEngine {
         }
 
         if (msg.type === 'pong') {
+          if (!this.isStreaming) return;
           const rtt = typeof msg.ts === 'number' ? Math.max(0, Date.now() - msg.ts) : null;
-          const serverBytes = typeof msg.bytesSent === 'number' ? msg.bytesSent : this.bytesSent;
+          const hasServerBytes = typeof msg.bytesSent === 'number';
+          const serverBytes = hasServerBytes ? (msg.bytesSent as number) : this.bytesSent;
+          const reportedBytes =
+            this.activeStreamEngine === 'server-ffmpeg' && hasServerBytes
+              ? serverBytes
+              : Math.max(this.bytesSent, serverBytes);
           const active = Number(msg.active ?? 0);
           const max = Number(msg.max ?? 0);
           this.callbacks.onStreamState({
             status: 'live',
             activePath: pathChoice,
             activePathLabel: pathLabel,
-            bytesSent: Math.max(this.bytesSent, serverBytes),
+            bytesSent: reportedBytes,
             latencyMs: rtt,
             slotInfo: max > 0 ? { active, max } : null,
           });
@@ -1382,17 +1556,35 @@ export class ShawtAudioEngine {
         if (this.ws.bufferedAmount + merged.byteLength <= eff.maxPendingBytes) {
           this.ws.send(merged);
           this.bytesSent += merged.byteLength;
-          const now = Date.now();
-          if (now - this.lastBytesEmitTs >= 1500) {
-            this.lastBytesEmitTs = now;
-            this.callbacks.onStreamState({ status: 'live', bytesSent: this.bytesSent });
+          if (this.activeStreamEngine !== 'server-ffmpeg') {
+            const now = Date.now();
+            if (now - this.lastBytesEmitTs >= 1500) {
+              this.lastBytesEmitTs = now;
+              this.callbacks.onStreamState({ status: 'live', bytesSent: this.bytesSent });
+            }
           }
         }
       }
     };
 
+    worker.onerror = (ev) => {
+      if (this.streamWorker !== worker) return;
+      const errMsg = `Encoder siaran bermasalah: ${ev.message || 'kesalahan Web Worker'}.`;
+      this.callbacks.onLog('error', errMsg);
+      this.teardownStreamTransport();
+      this.callbacks.onStreamState({ status: 'error', error: errMsg });
+    };
+
     worker.onmessage = (event) => {
+      if (this.streamWorker !== worker) return;
       const msg = event.data;
+      if (msg?.type === 'error') {
+        const errMsg = String(msg.message || 'Encoder siaran mengalami kesalahan.');
+        this.callbacks.onLog('error', errMsg);
+        this.teardownStreamTransport();
+        this.callbacks.onStreamState({ status: 'error', error: errMsg });
+        return;
+      }
       if (msg?.type === 'recycle') {
         this.forwardRecycle(this.streamWorklet, msg.left, msg.right);
         return;
@@ -1473,10 +1665,12 @@ export class ShawtAudioEngine {
   }
 
   async stopBroadcast(silent = false): Promise<void> {
+    this.broadcastAttemptId += 1;
     this.teardownStreamTransport();
     if (this.whip) {
-      await this.whip.stop();
+      const whip = this.whip;
       this.whip = null;
+      await whip.stop();
     }
     if (!silent) {
       this.callbacks.onLog('info', 'Siaran dihentikan.');
@@ -1493,7 +1687,7 @@ export class ShawtAudioEngine {
   private enqueueRecChunk(session: RecSession, blob: Blob, isMedia = false): void {
     if (blob.size <= 0) return;
     const hook = this.callbacks.onRecordDraftChunk;
-    if (!hook || session.draftFailed) {
+    if (!hook) {
       if (isMedia) session.mediaChunks.push(blob);
       else session.chunks.push(blob);
       return;
@@ -1501,6 +1695,7 @@ export class ShawtAudioEngine {
     const idx = session.chunkIndex;
     session.chunkIndex += 1;
     const snapshotBytes = session.bytes;
+    // Selalu antrekan ke flushChain meski draftFailed agar urutan potongan tetap FIFO
     session.flushChain = session.flushChain.then(async () => {
       if (session.draftFailed) {
         if (isMedia) session.mediaChunks.push(blob);
@@ -1578,14 +1773,22 @@ export class ShawtAudioEngine {
     const FLUSH_INTERVAL_MS = 2000;
     const WAV_SIZE_WARN = 500 * 1024 * 1024;
 
-    if (codec === 'webm-opus' && this.recMediaDest && typeof MediaRecorder !== 'undefined') {
+    if (codec === 'webm-opus') {
+      if (!this.recMediaDest || !isWebmRecordingSupported()) {
+        throw new Error('Format rekaman WebM/Opus tidak didukung oleh browser ini. Pilih MP3 atau WAV.');
+      }
       const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
         ? 'audio/webm;codecs=opus'
         : 'audio/webm';
-      const mr = new MediaRecorder(this.recMediaDest.stream, {
-        mimeType: mime,
-        audioBitsPerSecond: bitrate * 1000,
-      });
+      let mr: MediaRecorder;
+      try {
+        mr = new MediaRecorder(this.recMediaDest.stream, {
+          mimeType: mime,
+          audioBitsPerSecond: bitrate * 1000,
+        });
+      } catch {
+        throw new Error('Gagal memulai perekam WebM/Opus pada browser ini. Pilih MP3 atau WAV.');
+      }
       session.mediaRecorder = mr;
       mr.ondataavailable = (e) => {
         if (e.data.size > 0) {
@@ -1596,14 +1799,43 @@ export class ShawtAudioEngine {
           }
         }
       };
-      mr.start(2000);
+      mr.onerror = () => {
+        const msg = 'Perekam WebM/Opus mengalami kesalahan dan dihentikan.';
+        this.callbacks.onLog('error', msg);
+        this.callbacks.onRecordError?.(msg);
+        if (this.activeRecSession === session) {
+          void this.stopRecording();
+        }
+      };
+      try {
+        mr.start(2000);
+      } catch {
+        session.mediaRecorder = null;
+        throw new Error('Gagal memulai sesi rekaman WebM/Opus. Pilih MP3 atau WAV.');
+      }
       return session;
     }
 
     const worker = new Worker(new URL('./encoderWorker.ts', import.meta.url), { type: 'module' });
     session.worker = worker;
+    const handleRecWorkerFatal = (rawMsg: string) => {
+      if (session.finalized || session.worker !== worker) return;
+      const msg = rawMsg || 'Encoder rekaman mengalami kesalahan dan dihentikan.';
+      this.callbacks.onLog('error', msg);
+      this.callbacks.onRecordError?.(msg);
+      if (this.activeRecSession === session) {
+        void this.stopRecording();
+      }
+    };
+    worker.onerror = (ev) => {
+      handleRecWorkerFatal(`Encoder rekaman bermasalah: ${ev.message || 'kesalahan Web Worker'}.`);
+    };
     worker.onmessage = (event) => {
       const msg = event.data;
+      if (msg?.type === 'error') {
+        handleRecWorkerFatal(String(msg.message || 'Gagal memproses audio rekaman.'));
+        return;
+      }
       if (msg?.type === 'recycle') {
         this.forwardRecycle(this.recordWorklet, msg.left, msg.right);
         return;
@@ -1689,7 +1921,7 @@ export class ShawtAudioEngine {
         const worker = session.worker;
         session.worker = null;
         await new Promise<void>((resolve) => {
-          const timeout = window.setTimeout(resolve, 1000);
+          const timeout = window.setTimeout(resolve, 3000);
           const prev = worker.onmessage;
           worker.onmessage = (ev) => {
             prev?.call(worker, ev);
@@ -1732,10 +1964,18 @@ export class ShawtAudioEngine {
     return task;
   }
 
-  startRecording(codec: RecCodec, bitrate: number, channels: 1 | 2): void {
-    if (this.isRecording || !this.ctx) return;
+  startRecording(codec: RecCodec, bitrate: number, channels: 1 | 2): boolean {
+    if (this.isRecording || !this.ctx) return false;
+    let session: RecSession;
+    try {
+      session = this.createRecSession(codec, bitrate, channels);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal memulai rekaman.';
+      this.callbacks.onLog('error', msg);
+      this.callbacks.onRecordError?.(msg);
+      return false;
+    }
     this.isRecording = true;
-    const session = this.createRecSession(codec, bitrate, channels);
     this.activeRecSession = session;
     if (session.worker) {
       this.recordWorklet?.port.postMessage({ type: 'config', captureEnabled: true });
@@ -1746,6 +1986,7 @@ export class ShawtAudioEngine {
         ? `Rekaman dimulai (WebM/Opus ${bitrate} kbps).`
         : `Rekaman dimulai (${codec.toUpperCase()}${codec === 'mp3' ? ` ${bitrate} kbps` : ' 16-bit PCM'}).`,
     );
+    return true;
   }
 
   async stopRecording(): Promise<void> {
@@ -1753,7 +1994,25 @@ export class ShawtAudioEngine {
     this.isRecording = false;
     const session = this.activeRecSession;
     this.activeRecSession = null;
-    this.recordWorklet?.port.postMessage({ type: 'config', captureEnabled: false });
+    if (session?.worker && this.recordWorklet) {
+      this.drainingRecWorker = session.worker;
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(() => {
+          const idx = this.recordFlushResolvers.indexOf(done);
+          if (idx >= 0) this.recordFlushResolvers.splice(idx, 1);
+          resolve();
+        }, 120);
+        const done = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        this.recordFlushResolvers.push(done);
+        this.recordWorklet?.port.postMessage({ type: 'config', captureEnabled: false, ackFlush: true });
+      });
+      this.drainingRecWorker = null;
+    } else {
+      this.recordWorklet?.port.postMessage({ type: 'config', captureEnabled: false });
+    }
     if (session) {
       await this.finalizeRecSession(session);
     }
@@ -1762,11 +2021,46 @@ export class ShawtAudioEngine {
   async splitRecording(codec: RecCodec, bitrate: number, channels: 1 | 2): Promise<void> {
     if (!this.isRecording || !this.ctx) return;
     const prevSession = this.activeRecSession;
-    const nextSession = this.createRecSession(codec, bitrate, channels);
+    let nextSession: RecSession;
+    try {
+      nextSession = this.createRecSession(codec, bitrate, channels);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Gagal memisah file rekaman.';
+      this.callbacks.onLog('error', msg);
+      this.callbacks.onRecordError?.(msg);
+      return;
+    }
     // Swap immediately so live PCM keeps flowing into the new file without dropping audio
     this.activeRecSession = nextSession;
     if (nextSession.worker) {
       this.recordWorklet?.port.postMessage({ type: 'config', captureEnabled: true });
+      this.callbacks.onRecordProgress(0);
+      this.callbacks.onLog('info', 'File rekaman dipisah tanpa jeda dan dilanjutkan ke berkas baru.');
+      if (prevSession) {
+        void this.finalizeRecSession(prevSession);
+      }
+      return;
+    }
+
+    // Switching from worker-backed WAV/MP3 to WebM/Opus: drain partial worklet samples into prevSession first
+    if (prevSession?.worker && this.recordWorklet) {
+      this.drainingRecWorker = prevSession.worker;
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(() => {
+          const idx = this.recordFlushResolvers.indexOf(done);
+          if (idx >= 0) this.recordFlushResolvers.splice(idx, 1);
+          resolve();
+        }, 120);
+        const done = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        this.recordFlushResolvers.push(done);
+        this.recordWorklet?.port.postMessage({ type: 'config', captureEnabled: false, ackFlush: true });
+      });
+      if (this.drainingRecWorker === prevSession.worker) {
+        this.drainingRecWorker = null;
+      }
     } else {
       this.recordWorklet?.port.postMessage({ type: 'config', captureEnabled: false });
     }

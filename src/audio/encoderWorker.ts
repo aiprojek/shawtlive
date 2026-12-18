@@ -155,11 +155,78 @@ const workerScope = self as unknown as {
   onmessage: ((event: MessageEvent<WorkerInput>) => void) | null;
 };
 
-function postChunk(data: Uint8Array): void {
+const MP3_BLOCK_SIZE = 576;
+const VALID_MP3_SAMPLE_RATES = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000] as const;
+
+function normalizeMp3SampleRate(rate: number): number {
+  if (!Number.isFinite(rate) || rate <= 0) return 44100;
+  if (rate === 88200 || rate === 176400) return 44100;
+  if (rate >= 48000) return 48000;
+  let best: number = VALID_MP3_SAMPLE_RATES[0];
+  let bestDiff = Math.abs(rate - best);
+  for (const r of VALID_MP3_SAMPLE_RATES) {
+    const diff = Math.abs(rate - r);
+    if (diff < bestDiff) {
+      best = r;
+      bestDiff = diff;
+    }
+  }
+  return best;
+}
+
+function normalizeMp3Bitrate(bitrate: number): number {
+  if (!Number.isFinite(bitrate) || bitrate < 8) return 128;
+  return Math.min(320, Math.round(bitrate));
+}
+
+function postChunk(data: Int8Array | Uint8Array): void {
   if (data.byteLength === 0) return;
+  const bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   const copy = new Uint8Array(data.byteLength);
-  copy.set(data);
+  copy.set(bytes);
   workerScope.postMessage({ type: 'chunk', data: copy.buffer }, [copy.buffer]);
+}
+
+/**
+ * Feed @breezystack/lamejs in <= 576-sample chunks (the MPEG-2/2.5 frame size).
+ * Larger chunks (e.g. 2048/4096) trigger an internal resample offset bug in lamejs
+ * whenever it auto-downsamples (e.g. 44.1 kHz stereo at 64/96 kbps or 48 kHz at
+ * 96/112 kbps), producing valid MP3 frames containing pure silence.
+ */
+function encodeMp3Blocks(enc: Mp3Encoder, left: Int16Array, right?: Int16Array): void {
+  const len = left.length;
+  if (len <= MP3_BLOCK_SIZE) {
+    postChunk(right ? enc.encodeBuffer(left, right) : enc.encodeBuffer(left));
+    return;
+  }
+
+  const parts: Uint8Array[] = [];
+  let totalBytes = 0;
+  for (let offset = 0; offset < len; offset += MP3_BLOCK_SIZE) {
+    const end = Math.min(offset + MP3_BLOCK_SIZE, len);
+    const lSlice = left.subarray(offset, end);
+    const raw = right
+      ? enc.encodeBuffer(lSlice, right.subarray(offset, end))
+      : enc.encodeBuffer(lSlice);
+    if (raw.byteLength > 0) {
+      parts.push(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+      totalBytes += raw.byteLength;
+    }
+  }
+
+  if (totalBytes === 0) return;
+  if (parts.length === 1) {
+    postChunk(parts[0]);
+    return;
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let pos = 0;
+  for (const part of parts) {
+    merged.set(part, pos);
+    pos += part.byteLength;
+  }
+  workerScope.postMessage({ type: 'chunk', data: merged.buffer }, [merged.buffer]);
 }
 
 function recycleBuffers(left: Float32Array, right: Float32Array): void {
@@ -179,76 +246,100 @@ workerScope.onmessage = (event: MessageEvent<WorkerInput>) => {
 
   if (msg.type === 'init') {
     format = msg.format;
-    inputRate = msg.inputSampleRate;
-    targetRate = msg.targetSampleRate;
-    channels = msg.channels;
+    inputRate = Number.isFinite(msg.inputSampleRate) && msg.inputSampleRate > 0 ? msg.inputSampleRate : 44100;
+    const requestedTarget = Number.isFinite(msg.targetSampleRate) && msg.targetSampleRate > 0 ? msg.targetSampleRate : inputRate;
+    targetRate = format === 'mp3' ? normalizeMp3SampleRate(requestedTarget) : requestedTarget;
+    channels = msg.channels === 1 ? 1 : 2;
     resamplerL.reset(inputRate, targetRate);
     resamplerR.reset(inputRate, targetRate);
     encoder = null;
     if (format === 'mp3') {
-      encoder = new Mp3Encoder(channels, targetRate, msg.bitrate);
+      try {
+        encoder = new Mp3Encoder(channels, targetRate, normalizeMp3Bitrate(msg.bitrate));
+      } catch (err) {
+        workerScope.postMessage({
+          type: 'error',
+          message: err instanceof Error ? err.message : 'Gagal menginisialisasi encoder MP3.',
+        });
+        return;
+      }
     }
     workerScope.postMessage({ type: 'ready' });
     return;
   }
 
   if (msg.type === 'pcm') {
-    let resL: Float32Array;
-    let resR: Float32Array;
+    try {
+      let resL: Float32Array;
+      let resR: Float32Array;
 
-    if (channels === 1) {
-      let monoIn: Float32Array;
-      if (msg.right && msg.right !== msg.left) {
-        const len = msg.left.length;
-        if (monoScratch.length < len) monoScratch = new Float32Array(len);
-        const mix = monoScratch.subarray(0, len);
-        for (let i = 0; i < len; i++) {
-          mix[i] = 0.5 * (msg.left[i] + (msg.right[i] ?? 0));
-        }
-        monoIn = mix;
-      } else {
-        monoIn = msg.left;
-      }
-      resL = resamplerL.process(monoIn);
-      resR = resL;
-    } else {
-      resL = resamplerL.process(msg.left);
-      resR = resamplerR.process(msg.right);
-    }
-
-    if (resL.length > 0) {
-      const i16L = floatToInt16(resL);
-
-      if (format === 'mp3' && encoder) {
-        if (channels === 1) {
-          postChunk(encoder.encodeBuffer(i16L));
-        } else {
-          const i16R = floatToInt16(resR);
-          postChunk(encoder.encodeBuffer(i16L, i16R));
-        }
-      } else if (format === 'pcm-s16le') {
-        if (channels === 1) {
-          workerScope.postMessage({ type: 'chunk', data: i16L.buffer }, [i16L.buffer]);
-        } else {
-          const i16R = floatToInt16(resR);
-          const interleaved = new Int16Array(i16L.length * 2);
-          for (let i = 0; i < i16L.length; i++) {
-            interleaved[i * 2] = i16L[i];
-            interleaved[i * 2 + 1] = i16R[i] ?? 0;
+      if (channels === 1) {
+        let monoIn: Float32Array;
+        if (msg.right && msg.right !== msg.left) {
+          const len = msg.left.length;
+          if (monoScratch.length < len) monoScratch = new Float32Array(len);
+          const mix = monoScratch.subarray(0, len);
+          for (let i = 0; i < len; i++) {
+            mix[i] = 0.5 * (msg.left[i] + (msg.right[i] ?? 0));
           }
-          workerScope.postMessage({ type: 'chunk', data: interleaved.buffer }, [interleaved.buffer]);
+          monoIn = mix;
+        } else {
+          monoIn = msg.left;
+        }
+        resL = resamplerL.process(monoIn);
+        resR = resL;
+      } else {
+        resL = resamplerL.process(msg.left);
+        resR = resamplerR.process(msg.right);
+      }
+
+      if (resL.length > 0) {
+        const i16L = floatToInt16(resL);
+
+        if (format === 'mp3' && encoder) {
+          if (channels === 1) {
+            encodeMp3Blocks(encoder, i16L);
+          } else {
+            const i16R = floatToInt16(resR);
+            encodeMp3Blocks(encoder, i16L, i16R);
+          }
+        } else if (format === 'pcm-s16le') {
+          if (channels === 1) {
+            workerScope.postMessage({ type: 'chunk', data: i16L.buffer }, [i16L.buffer]);
+          } else {
+            const i16R = floatToInt16(resR);
+            const interleaved = new Int16Array(i16L.length * 2);
+            for (let i = 0; i < i16L.length; i++) {
+              interleaved[i * 2] = i16L[i];
+              interleaved[i * 2 + 1] = i16R[i] ?? 0;
+            }
+            workerScope.postMessage({ type: 'chunk', data: interleaved.buffer }, [interleaved.buffer]);
+          }
         }
       }
+    } catch (err) {
+      workerScope.postMessage({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Gagal mengodekan audio MP3.',
+      });
+    } finally {
+      recycleBuffers(msg.left, msg.right);
     }
-
-    recycleBuffers(msg.left, msg.right);
     return;
   }
 
   if (msg.type === 'flush') {
-    if (format === 'mp3' && encoder) {
-      postChunk(encoder.flush());
+    try {
+      if (format === 'mp3' && encoder) {
+        postChunk(encoder.flush());
+      }
+    } catch (err) {
+      workerScope.postMessage({
+        type: 'error',
+        message: err instanceof Error ? err.message : 'Gagal menyelesaikan buffer MP3.',
+      });
+    } finally {
+      workerScope.postMessage({ type: 'flushed' });
     }
-    workerScope.postMessage({ type: 'flushed' });
   }
 };

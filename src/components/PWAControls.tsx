@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Check, Download, RefreshCw, Share, Smartphone, WifiOff, X } from 'lucide-react';
 import { useOnlineStatus, usePWAInstall, usePwaStatus } from '../hooks/usePWAInstall';
 
@@ -13,6 +13,48 @@ export function PWAInstallButton({
   const { offlineReady, needRefresh, applyUpdate } = usePwaStatus();
   const isOnline = useOnlineStatus();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+  const iosDialogRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!showIOSGuide) return;
+    const prevOverflow = document.body.style.overflow;
+    const prevFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    document.body.style.overflow = 'hidden';
+    iosDialogRef.current?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setShowIOSGuide(false);
+        return;
+      }
+      if (e.key === 'Tab' && iosDialogRef.current) {
+        const focusable = Array.from(
+          iosDialogRef.current.querySelectorAll<HTMLElement>(
+            'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusable.length === 0) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement;
+        if (e.shiftKey) {
+          if (active === first || active === iosDialogRef.current) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (active === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      document.body.style.overflow = prevOverflow;
+      prevFocused?.focus?.();
+    };
+  }, [showIOSGuide]);
 
   const iosModal = showIOSGuide ? (
     <div
@@ -23,7 +65,9 @@ export function PWAInstallButton({
       onClick={() => setShowIOSGuide(false)}
     >
       <div
-        className="w-full max-w-sm rounded-2xl border border-white/[0.12] bg-[#15181D] p-5 shadow-2xl space-y-4"
+        ref={iosDialogRef}
+        tabIndex={-1}
+        className="w-full max-w-sm rounded-2xl border border-white/[0.12] bg-[#15181D] p-5 shadow-2xl space-y-4 outline-none"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-3">

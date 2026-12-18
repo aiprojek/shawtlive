@@ -403,11 +403,8 @@ export function AboutTab({
             >
               <div className="flex items-start gap-2.5">
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#FCA5A5]" aria-hidden="true" />
-                <div className="min-w-0 space-y-0.5">
+                <div className="min-w-0">
                   <p>{describeFeedbackError(errorReason)}</p>
-                  <p className="font-mono text-[11px] text-[#FCA5A5]/85 break-all">
-                    Kode: {errorReason}
-                  </p>
                 </div>
               </div>
               {mailtoHref && (
@@ -454,7 +451,7 @@ export function AboutTab({
                   {APP_LINKS.developer.name}
                 </div>
                 <div className="font-mono text-[11px] text-[#9CA3AF] truncate">
-                  www.aiprojek01.my.id
+                  aiprojek01.my.id
                 </div>
               </div>
             </div>
@@ -517,7 +514,11 @@ export function AboutTab({
       <div className="space-y-3">
         <SectionHeading
           title="Repositori & Komunitas"
-          description="Tautan bertanda Draft adalah pratinjau awal dan belum dipublikasikan."
+          description={
+            [APP_LINKS.github, APP_LINKS.telegram].some((l) => l.draft)
+              ? 'Tautan bertanda Draft adalah pratinjau awal dan belum dipublikasikan.'
+              : 'Kode sumber terbuka, pelaporan isu, dan diskusi pengguna.'
+          }
         />
 
         <div className="divide-y divide-white/[0.07] rounded-2xl border border-white/[0.08] bg-[#131518] overflow-hidden">
@@ -527,7 +528,16 @@ export function AboutTab({
       </div>
 
       <p className="border-t border-white/[0.07] pt-4 text-[11px] text-[#6F7682] leading-relaxed">
-        {APP_NAME} dikembangkan secara independen oleh {APP_LINKS.developer.name}.
+        {APP_NAME} dikembangkan secara independen oleh{' '}
+        <a
+          href={APP_LINKS.developer.url}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="text-[#9CA3AF] hover:text-[#F3F4F6] underline-offset-4 hover:underline transition-colors"
+        >
+          {APP_LINKS.developer.name}
+        </a>
+        .
       </p>
     </div>
   );

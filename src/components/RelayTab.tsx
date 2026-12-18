@@ -15,6 +15,7 @@ import workerJsRaw from '../../cloudflare-worker/worker.js?raw';
 import { DEFAULT_PATH1_POLICY } from '../types/broadcast';
 import type { RelayPathChoice, RelayServerConfig, RelaySettings } from '../types/broadcast';
 import { triggerDownload } from '../utils/config';
+import { fetchWithTimeout } from '../utils/fetchWithTimeout';
 import {
   FieldLabel,
   SectionHeading,
@@ -95,6 +96,74 @@ export function RelayTab({
 
   const personalWorkerCode = useMemo(() => buildPersonalWorkerCode(workerJsRaw), []);
 
+  const probePath2Direct = async (): Promise<ProbeResult | null> => {
+    let raw = relay.path2Url.trim();
+    if (!raw) return null;
+    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) raw = `https://${raw}`;
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      return { ok: false, error: 'Format URL Worker Jalur 2 tidak valid.', checkedAt: Date.now() };
+    }
+    if (parsed.protocol === 'ws:') parsed.protocol = 'http:';
+    if (parsed.protocol === 'wss:') parsed.protocol = 'https:';
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return { ok: false, error: 'URL Worker harus diawali https:// atau http://.', checkedAt: Date.now() };
+    }
+    const base = `${parsed.origin}${parsed.pathname.replace(/\/ws\/?$/i, '').replace(/\/+$/, '')}`;
+    const t0 = Date.now();
+    try {
+      const directRes = await fetchWithTimeout(`${base}/health`, {}, 5000);
+      if (!directRes.ok) {
+        return {
+          ok: false,
+          error: `Worker merespons HTTP ${directRes.status}.`,
+          checkedAt: Date.now(),
+        };
+      }
+      const ct = (directRes.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('application/json')) {
+        return {
+          ok: false,
+          error: 'Endpoint Worker tidak mengembalikan respons JSON yang valid.',
+          checkedAt: Date.now(),
+        };
+      }
+      const d = (await directRes.json()) as {
+        ok?: boolean;
+        label?: string;
+        active?: number;
+        max?: number;
+        requiresAuth?: boolean;
+        policy?: { locked?: boolean; allowedBitrates?: number[] };
+      };
+      if (!d || typeof d !== 'object' || d.ok !== true) {
+        return {
+          ok: false,
+          error: 'Respons Worker tidak sesuai format ShawtLive.',
+          checkedAt: Date.now(),
+        };
+      }
+      return {
+        ok: true,
+        label: d.label,
+        active: d.active,
+        max: d.max,
+        requiresAuth: d.requiresAuth,
+        policy: d.policy,
+        latencyMs: Date.now() - t0,
+        checkedAt: Date.now(),
+      };
+    } catch {
+      return {
+        ok: false,
+        error: 'Gagal menghubungi Worker secara langsung. Pastikan URL benar dan CORS/origin diizinkan.',
+        checkedAt: Date.now(),
+      };
+    }
+  };
+
   const runProbe = async (which: RelayPathChoice) => {
     if (!navigator.onLine) {
       const err: ProbeResult = {
@@ -108,13 +177,31 @@ export function RelayTab({
     }
     setProbing(which);
     try {
-      const res = await fetch('/api/relay/probe', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(
-          which === 'path1' ? { target: 'dev' } : { target: 'custom', url: relay.path2Url },
-        ),
-      });
+      const res = await fetchWithTimeout(
+        '/api/relay/probe',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(
+            which === 'path1' ? { target: 'dev' } : { target: 'custom', url: relay.path2Url },
+          ),
+        },
+        10_000,
+      );
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      if (!ct.includes('application/json')) {
+        if (which === 'path2') {
+          const direct = await probePath2Direct();
+          if (direct) setProbe2(direct);
+          return;
+        }
+        setProbe1({
+          ok: false,
+          error: 'Endpoint uji Jalur 1 tidak tersedia di hosting statis ini.',
+          checkedAt: Date.now(),
+        });
+        return;
+      }
       const data = (await res.json()) as Omit<ProbeResult, 'checkedAt'>;
       const result: ProbeResult = { ...data, checkedAt: Date.now() };
       if (which === 'path1') {
@@ -123,10 +210,20 @@ export function RelayTab({
           onPath1SlotDetected?.({ active: result.active ?? 0, max: result.max });
         }
         onRefreshConfig();
+      } else if (!result.ok && res.status === 404) {
+        const direct = await probePath2Direct();
+        setProbe2(direct ?? result);
       } else {
         setProbe2(result);
       }
     } catch {
+      if (which === 'path2') {
+        const direct = await probePath2Direct();
+        if (direct) {
+          setProbe2(direct);
+          return;
+        }
+      }
       const err: ProbeResult = { ok: false, error: 'Gagal menghubungi server uji.', checkedAt: Date.now() };
       if (which === 'path1') setProbe1(err);
       else setProbe2(err);
@@ -201,16 +298,25 @@ export function RelayTab({
 
   const devWorkers = serverConfig.devWorkers ?? [];
   const devWorkerCount = devWorkers.length > 0 ? devWorkers.length : serverConfig.devWorkerConfigured ? 1 : 0;
+  const isPath1Unavailable = !serverConfig.devWorkerConfigured && serverConfig.builtinRelayAvailable === false;
 
-  const path1Slots = probe1?.ok && probe1.max
-    ? `${probe1.active ?? 0}/${probe1.max} slot`
-    : activeSlotInfo
-      ? `${activeSlotInfo.active}/${activeSlotInfo.max} slot`
-      : `${serverConfig.builtInRelay.active}/${serverConfig.builtInRelay.max * Math.max(1, devWorkerCount)} slot`;
+  const path1Slots = isPath1Unavailable
+    ? 'Belum aktif di hosting ini'
+    : probe1?.ok && probe1.max
+      ? `${probe1.active ?? 0}/${probe1.max} slot`
+      : activeSlotInfo
+        ? `${activeSlotInfo.active}/${activeSlotInfo.max} slot`
+        : serverConfig.devWorkerConfigured
+          ? 'Belum diuji'
+          : serverConfig.builtInRelay.max > 0
+            ? `${serverConfig.builtInRelay.active}/${serverConfig.builtInRelay.max} slot`
+            : 'Memeriksa...';
 
-  const path1Title = serverConfig.devWorkerConfigured && serverConfig.devWorkerLabel
-    ? serverConfig.devWorkerLabel
-    : 'Utama (Siap Pakai)';
+  const path1Title = isPath1Unavailable
+    ? 'Utama (Belum Aktif)'
+    : serverConfig.devWorkerConfigured && serverConfig.devWorkerLabel
+      ? serverConfig.devWorkerLabel
+      : 'Utama (Siap Pakai)';
 
   return (
     <div className="space-y-6">
@@ -251,21 +357,25 @@ export function RelayTab({
                   Jalur 1 — {path1Title}
                 </div>
                 <p className="mt-0.5 text-xs text-[#9CA3AF] leading-relaxed">
-                  {isPath1Locked
-                    ? `Langsung bisa dipakai tanpa pengaturan tambahan. Kualitas diatur ke MP3 Mono 44.1 kHz (${minBr}–${maxBr} kbps) agar stabil dipakai bersama.`
-                    : 'Langsung bisa dipakai tanpa pengaturan tambahan untuk menghubungkan siaran Anda ke server radio.'}
+                  {isPath1Unavailable
+                    ? 'Hosting statis ini belum memiliki Worker Jalur 1. Atur DEV_WORKER_URL pada variabel lingkungan, atau gunakan Jalur 2 (Cadangan Pribadi) di bawah.'
+                    : isPath1Locked
+                      ? `Langsung bisa dipakai tanpa pengaturan tambahan. Kualitas diatur ke MP3 Mono 44.1 kHz (${minBr}–${maxBr} kbps) agar stabil dipakai bersama.`
+                      : 'Langsung bisa dipakai tanpa pengaturan tambahan untuk menghubungkan siaran Anda ke server radio.'}
                 </p>
                 <div className="mt-2 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono-num text-xs text-[#D1D5DB]">
                   <span>
-                    {serverConfig.devWorkerConfigured
-                      ? devWorkerCount > 1
-                        ? `Jalur Resmi (${devWorkerCount} Worker)`
-                        : 'Jalur Resmi'
-                      : 'Server Utama'}
+                    {isPath1Unavailable
+                      ? 'Mode Statis'
+                      : serverConfig.devWorkerConfigured
+                        ? devWorkerCount > 1
+                          ? `Jalur Resmi (${devWorkerCount} Worker)`
+                          : 'Jalur Resmi'
+                        : 'Server Utama'}
                   </span>
                   <span aria-hidden="true" className="text-[#6F7682]">·</span>
-                  <span>{path1Slots}</span>
-                  {isPath1Locked && (
+                  <span className={isPath1Unavailable ? 'text-[#FBBF24]' : undefined}>{path1Slots}</span>
+                  {!isPath1Unavailable && isPath1Locked && (
                     <>
                       <span aria-hidden="true" className="text-[#6F7682]">·</span>
                       <span className="inline-flex items-center gap-1 text-[#A1A7B3]">

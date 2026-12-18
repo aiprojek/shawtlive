@@ -25,6 +25,7 @@ import type {
   StreamSettings,
   TlsSettings,
 } from '../types/broadcast';
+import { fetchWithTimeout } from '../utils/fetchWithTimeout';
 import { serverTypeLabel } from '../utils/config';
 import { RelayTab } from './RelayTab';
 import {
@@ -226,6 +227,22 @@ export function ConnectionsTab({
       setFormError('Alamat host / IP server radio wajib diisi.');
       return;
     }
+    if (/\s/.test(host) || host.includes('://')) {
+      setFormError('Masukkan nama host atau IP saja tanpa spasi maupun http:// / https://.');
+      return;
+    }
+    const customStatsUrl = editingServer.customStatsUrl.trim();
+    if (customStatsUrl) {
+      try {
+        const u = new URL(customStatsUrl);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') {
+          throw new Error('bad-proto');
+        }
+      } catch {
+        setFormError('URL statistik pendengar kustom harus diawali http:// atau https://.');
+        return;
+      }
+    }
     const parsedPort = Number(portDraft.trim());
     if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
       setFormError('Port harus berupa angka bulat antara 1 hingga 65535.');
@@ -239,6 +256,7 @@ export function ConnectionsTab({
       host,
       port: parsedPort,
       shoutcastSid: parsedSid,
+      customStatsUrl,
     };
     const exists = servers.some((s) => s.id === nextItem.id);
     const nextList = exists
@@ -277,18 +295,32 @@ export function ConnectionsTab({
         }
         return;
       }
-      const res = await fetch('/api/test-server', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          host: srv.host,
-          port: srv.port,
-          protocol: srv.type,
-          tls: srv.tls,
-          rejectUnauthorized: !tls.ignoreCertErrors,
-          customCa: tls.customCaPem || undefined,
-        }),
-      });
+      const cleanHost = srv.host.trim();
+      if (!cleanHost) {
+        setTestResult({ ok: false, message: 'Alamat host server wajib diisi terlebih dahulu.' });
+        return;
+      }
+      const res = await fetchWithTimeout(
+        '/api/test-server',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            host: cleanHost,
+            port: srv.port,
+            protocol: srv.type,
+            tls: srv.tls,
+            rejectUnauthorized: !tls.ignoreCertErrors,
+            customCa: tls.customCaPem || undefined,
+          }),
+        },
+        12_000,
+      );
+      const contentType = res.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        setTestResult({ ok: false, message: 'Server uji koneksi tidak mengembalikan respons JSON yang valid.' });
+        return;
+      }
       const data = (await res.json()) as { ok: boolean; message?: string; error?: string; latencyMs?: number };
       setTestResult({
         ok: data.ok,
@@ -1013,25 +1045,30 @@ export function ConnectionsTab({
               title="Pembaruan Judul Lagu"
               description="Mountpoint Icecast dan password SHOUTcast otomatis di-URL-encode agar aman untuk karakter khusus."
             />
-            <div className="flex items-center gap-2">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const trimmed = manualSong.trim();
+                if (!trimmed || !activeServer || activeServer.type === 'whip') return;
+                onSendSong(trimmed);
+                setManualSong('');
+              }}
+              className="flex items-center gap-2"
+            >
               <StudioInput
                 value={manualSong}
                 onChange={(e) => setManualSong(e.target.value)}
                 placeholder="Ketik Artis - Judul Lagu"
               />
               <button
-                type="button"
+                type="submit"
                 disabled={!manualSong.trim() || !activeServer || activeServer.type === 'whip'}
-                onClick={() => {
-                  onSendSong(manualSong.trim());
-                  setManualSong('');
-                }}
                 className="flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#E5483F] px-4 text-xs font-semibold text-white hover:bg-[#d13b33] disabled:opacity-40 whitespace-nowrap shrink-0"
               >
                 <Send className="h-3.5 w-3.5" />
                 <span>Kirim</span>
               </button>
-            </div>
+            </form>
 
             {stream.songHistory.length > 0 && (
               <div className="space-y-1.5">

@@ -133,9 +133,12 @@ export function AudioTab({
     const id = window.setInterval(() => {
       const el = getDeckAudioEl();
       if (!el) return;
-      setDeckPlaying(!el.paused);
-      setDeckPos(el.currentTime || 0);
-      setDeckDur(Number.isFinite(el.duration) ? el.duration : 0);
+      const nextPlaying = !el.paused;
+      const nextPos = el.currentTime || 0;
+      const nextDur = Number.isFinite(el.duration) ? el.duration : 0;
+      setDeckPlaying((prev) => (prev === nextPlaying ? prev : nextPlaying));
+      setDeckPos((prev) => (prev === nextPos ? prev : nextPos));
+      setDeckDur((prev) => (prev === nextDur ? prev : nextDur));
     }, 300);
     return () => clearInterval(id);
   }, [audio.secondaryMode, getDeckAudioEl]);
@@ -760,13 +763,23 @@ export function AudioTab({
                   }}
                 >
                   <option value="client-mp3">Web Worker Browser (MP3 · cocok Cloudflare Worker)</option>
-                  <option value="server-ffmpeg" disabled={effective.locked || !relayServerConfig.builtInRelay.hasFfmpeg}>
+                  <option
+                    value="server-ffmpeg"
+                    disabled={
+                      effective.locked ||
+                      relayPath === 'path2' ||
+                      relayServerConfig.devWorkerConfigured ||
+                      !relayServerConfig.builtInRelay.hasFfmpeg
+                    }
+                  >
                     Relay Server FFmpeg (MP3, OGG, Opus, AAC+, FLAC)
                     {effective.locked
                       ? ' — dikunci pada Jalur 1'
-                      : !relayServerConfig.builtInRelay.hasFfmpeg
-                        ? ' — tidak tersedia'
-                        : ''}
+                      : relayPath === 'path2' || relayServerConfig.devWorkerConfigured
+                        ? ' — tidak didukung di Cloudflare Worker'
+                        : !relayServerConfig.builtInRelay.hasFfmpeg
+                          ? ' — tidak tersedia'
+                          : ''}
                   </option>
                 </StudioSelect>
               </div>
@@ -954,7 +967,12 @@ export function AudioTab({
                         step={0.5}
                         disabled={isLive}
                         value={encoding.vorbisQuality}
-                        onChange={(e) => onChangeEncoding({ vorbisQuality: Number(e.target.value) })}
+                        onChange={(e) => {
+                          if (e.target.value.trim() === '') return;
+                          const v = Number(e.target.value);
+                          if (!Number.isFinite(v)) return;
+                          onChangeEncoding({ vorbisQuality: Math.max(-1, Math.min(10, v)) });
+                        }}
                       />
                     </div>
                     <div>
@@ -1072,9 +1090,12 @@ export function AudioTab({
                       max={8}
                       disabled={isLive}
                       value={encoding.flacLevel}
-                      onChange={(e) =>
-                        onChangeEncoding({ flacLevel: Math.max(0, Math.min(8, Number(e.target.value) || 5)) })
-                      }
+                      onChange={(e) => {
+                        if (e.target.value.trim() === '') return;
+                        const v = Number(e.target.value);
+                        if (!Number.isFinite(v)) return;
+                        onChangeEncoding({ flacLevel: Math.max(0, Math.min(8, Math.round(v))) });
+                      }}
                     />
                   </div>
                 )}

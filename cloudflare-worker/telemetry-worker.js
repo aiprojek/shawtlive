@@ -22,8 +22,30 @@ const NATIVE_ORIGINS = new Set([
   'https://tauri.localhost',
   'app://-',
   'file://',
-  'null',
 ]);
+
+const MAX_RATE_BUCKETS = 4096;
+const rateBuckets = new Map();
+function checkRateLimit(key, limit, windowMs = 60_000) {
+  const now = Date.now();
+  const entry = rateBuckets.get(key);
+  if (!entry || entry.resetAt <= now) {
+    if (rateBuckets.size >= MAX_RATE_BUCKETS) {
+      for (const [k, v] of rateBuckets) {
+        if (v.resetAt <= now) rateBuckets.delete(k);
+      }
+      if (rateBuckets.size >= MAX_RATE_BUCKETS) {
+        const oldest = rateBuckets.keys().next().value;
+        if (oldest !== undefined) rateBuckets.delete(oldest);
+      }
+    }
+    rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (entry.count >= limit) return false;
+  entry.count += 1;
+  return true;
+}
 
 function cleanSingleLine(raw, maxLen) {
   return String(raw ?? '')
@@ -65,6 +87,7 @@ function parseAllowedOrigins(raw) {
 function resolveDirectOrigin(request, env) {
   const origin = (request.headers.get('origin') || '').trim();
   if (!origin) return { allowed: true, allowOriginHeader: null };
+  if (origin === 'null') return { allowed: false, allowOriginHeader: null };
   if (NATIVE_ORIGINS.has(origin)) return { allowed: true, allowOriginHeader: origin };
   const allowedList = parseAllowedOrigins(env?.ALLOWED_ORIGINS);
   if (allowedList.includes(origin)) return { allowed: true, allowOriginHeader: origin };
@@ -90,6 +113,8 @@ function buildHeaders(allowOriginHeader) {
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
     Vary: 'Origin',
   };
   if (allowOriginHeader) {
@@ -154,16 +179,44 @@ function validatePayload(src) {
   };
 }
 
+async function readStreamTextLimited(stream, maxBytes, contentLengthHeader = null) {
+  if (contentLengthHeader) {
+    const lenHeader = Number(contentLengthHeader);
+    if (Number.isFinite(lenHeader) && lenHeader > maxBytes) {
+      return { ok: false, error: 'payload_too_large' };
+    }
+  }
+  if (!stream) return { ok: true, text: '' };
+  const reader = stream.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch {}
+          return { ok: false, error: 'payload_too_large' };
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, text: new TextDecoder().decode(merged) };
+}
+
 async function readTextLimited(request, maxBytes) {
-  const lenHeader = Number(request.headers.get('content-length') || '0');
-  if (Number.isFinite(lenHeader) && lenHeader > maxBytes) {
-    return { ok: false, error: 'payload_too_large' };
-  }
-  const buf = await request.arrayBuffer();
-  if (buf.byteLength > maxBytes) {
-    return { ok: false, error: 'payload_too_large' };
-  }
-  return { ok: true, text: new TextDecoder().decode(buf) };
+  return readStreamTextLimited(request.body, maxBytes, request.headers.get('content-length'));
 }
 
 export default {
@@ -203,18 +256,25 @@ export default {
       allowOriginHeader = originCheck.allowOriginHeader;
     }
 
+    const clientIp = (request.headers.get('CF-Connecting-IP') || 'unknown').trim() || 'unknown';
+
     if (request.method === 'GET') {
-      return jsonOut(
-        {
-          ok: gasConfigured && Boolean(gasSecret),
-          configured: gasConfigured,
-          requireSecret,
-          hasSecret: Boolean(workerSecret),
-          hasGasSecret: Boolean(gasSecret),
-        },
-        200,
-        allowOriginHeader,
-      );
+      if (!requireSecret && !checkRateLimit(`get:${clientIp}`, 15, 60_000)) {
+        return jsonOut({ status: 'error', message: 'rate_limited' }, 429, allowOriginHeader);
+      }
+      const payload = requireSecret
+        ? {
+            ok: gasConfigured && Boolean(gasSecret),
+            configured: gasConfigured,
+            requireSecret,
+            hasSecret: Boolean(workerSecret),
+            hasGasSecret: Boolean(gasSecret),
+          }
+        : {
+            ok: gasConfigured && Boolean(gasSecret),
+            configured: gasConfigured,
+          };
+      return jsonOut(payload, 200, allowOriginHeader);
     }
 
     if (request.method !== 'POST') {
@@ -242,6 +302,13 @@ export default {
       return jsonOut({ status: 'error', message: validated.error }, 400, allowOriginHeader);
     }
 
+    if (!requireSecret) {
+      const isFeedback = validated.payload.action === 'feedback';
+      if (!checkRateLimit(isFeedback ? `fb:${clientIp}` : `ping:${clientIp}`, isFeedback ? 5 : 20, 60_000)) {
+        return jsonOut({ status: 'error', message: 'rate_limited' }, 429, allowOriginHeader);
+      }
+    }
+
     const forwardPayload = {
       ...validated.payload,
       secret: gasSecret,
@@ -254,10 +321,15 @@ export default {
         headers: { 'Content-Type': 'text/plain; charset=utf-8' },
         body: JSON.stringify(forwardPayload),
         redirect: 'follow',
+        signal: AbortSignal.timeout(8000),
       });
 
       const contentType = (gasRes.headers.get('content-type') || '').toLowerCase();
-      const text = await gasRes.text();
+      const gasRead = await readStreamTextLimited(gasRes.body, 64 * 1024, gasRes.headers.get('content-length'));
+      if (!gasRead.ok) {
+        return jsonOut({ status: 'error', message: 'gas_response_too_large' }, 502, allowOriginHeader);
+      }
+      const text = gasRead.text;
       if (contentType.includes('text/html') || /^\s*</.test(text)) {
         return jsonOut(
           { status: 'error', message: 'gas_auth_required_or_html_response' },

@@ -1,4 +1,5 @@
 import type http from 'node:http';
+import { isTrustedProxyAddress } from './ssrf.ts';
 
 export const TELEMETRY_MAX_BYTES = 16 * 1024;
 export const TELEMETRY_CATEGORIES = new Set(['Bug', 'Saran Fitur', 'Pesan'] as const);
@@ -11,7 +12,6 @@ const NATIVE_ORIGINS = new Set([
   'https://tauri.localhost',
   'app://-',
   'file://',
-  'null',
 ]);
 
 export interface TelemetryEnvConfig {
@@ -68,6 +68,9 @@ export function resolveTelemetryOrigin(
   if (!origin) {
     return { allowed: true, allowOriginHeader: null };
   }
+  if (origin === 'null') {
+    return { allowed: false, allowOriginHeader: null };
+  }
 
   if (NATIVE_ORIGINS.has(origin)) {
     return { allowed: true, allowOriginHeader: origin };
@@ -91,12 +94,11 @@ export function resolveTelemetryOrigin(
   const allowedHosts = new Set<string>();
   const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
   if (hostHeader) allowedHosts.add(hostHeader);
+  const remoteAddr = req.socket?.remoteAddress || '';
   const fwdHost = typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'] : '';
-  if (fwdHost) {
-    for (const part of fwdHost.split(',')) {
-      const cleaned = part.trim().toLowerCase();
-      if (cleaned) allowedHosts.add(cleaned);
-    }
+  if (fwdHost && isTrustedProxyAddress(remoteAddr)) {
+    const parts = fwdHost.split(',').map((p) => p.trim().toLowerCase()).filter(Boolean);
+    if (parts.length > 0) allowedHosts.add(parts[parts.length - 1]);
   }
   if (appUrlHost) allowedHosts.add(appUrlHost.toLowerCase());
 

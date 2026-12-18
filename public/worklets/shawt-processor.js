@@ -43,10 +43,17 @@ class ShawtAudioProcessor extends AudioWorkletProcessor {
         return;
       }
 
+      if (msg.type === 'flush') {
+        this.flushPartial();
+        this.port.postMessage({ type: 'flushed' });
+        return;
+      }
+
       if (msg.type === 'config') {
         if (typeof msg.bufferSize === 'number' && Number.isFinite(msg.bufferSize)) {
           const nextSize = Math.max(256, Math.min(4096, Math.round(msg.bufferSize)));
           if (nextSize !== this.bufferSize) {
+            if (this.captureEnabled && this.writeOffset > 0) this.flushPartial();
             this.bufferSize = nextSize;
             this.pool = [];
             this.bufL = new Float32Array(nextSize);
@@ -56,8 +63,15 @@ class ShawtAudioProcessor extends AudioWorkletProcessor {
         }
         if (typeof msg.routing === 'string') this.routing = msg.routing;
         if (typeof msg.captureEnabled === 'boolean') {
+          const wasEnabled = this.captureEnabled;
+          if (wasEnabled && !msg.captureEnabled && this.writeOffset > 0) {
+            this.flushPartial();
+          }
           this.captureEnabled = msg.captureEnabled;
-          if (!this.captureEnabled) this.writeOffset = 0;
+          if (!this.captureEnabled) {
+            this.writeOffset = 0;
+            if (msg.ackFlush) this.port.postMessage({ type: 'flushed' });
+          }
         }
         if (typeof msg.meterEnabled === 'boolean') {
           this.meterEnabled = msg.meterEnabled;
@@ -75,6 +89,17 @@ class ShawtAudioProcessor extends AudioWorkletProcessor {
         }
       }
     };
+  }
+
+  flushPartial() {
+    if (this.writeOffset <= 0) return;
+    const leftCopy = this.bufL.slice(0, this.writeOffset);
+    const rightCopy = this.bufR.slice(0, this.writeOffset);
+    this.writeOffset = 0;
+    this.port.postMessage(
+      { type: 'pcm', left: leftCopy, right: rightCopy },
+      [leftCopy.buffer, rightCopy.buffer],
+    );
   }
 
   acquirePair() {

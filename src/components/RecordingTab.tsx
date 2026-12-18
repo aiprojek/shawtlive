@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Download, FolderOpen, Pause, Pencil, Play, RotateCcw, Trash2, X } from 'lucide-react';
+import { isWebmRecordingSupported } from '../audio/audioEngine';
 import { BITRATE_OPTIONS } from '../types/broadcast';
 import type { RecCodec, RecordingSettings, SavedRecording } from '../types/broadcast';
 import { formatBytes, formatDuration, formatRecordingFilename } from '../utils/config';
@@ -13,6 +14,65 @@ import {
   StudioSelect,
   ToggleSwitch,
 } from './ui/Controls';
+
+function DraftNumberInput({
+  id,
+  value,
+  min,
+  max,
+  onCommit,
+}: {
+  id: string;
+  value: number;
+  min: number;
+  max: number;
+  onCommit: (next: number) => void;
+}) {
+  const [draft, setDraft] = useState(String(value));
+
+  useEffect(() => {
+    setDraft(String(value));
+  }, [value]);
+
+  const commit = (raw: string) => {
+    const trimmed = raw.trim();
+    if (trimmed === '') {
+      setDraft(String(min));
+      onCommit(min);
+      return;
+    }
+    const parsed = Math.round(Number(trimmed));
+    if (!Number.isFinite(parsed)) {
+      setDraft(String(value));
+      return;
+    }
+    const clamped = Math.max(min, Math.min(max, parsed));
+    setDraft(String(clamped));
+    onCommit(clamped);
+  };
+
+  return (
+    <StudioInput
+      id={id}
+      type="number"
+      inputMode="numeric"
+      min={min}
+      max={max}
+      value={draft}
+      onChange={(e) => {
+        const next = e.target.value;
+        setDraft(next);
+        if (next.trim() !== '') {
+          const parsed = Math.round(Number(next));
+          if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
+            onCommit(parsed);
+          }
+        }
+      }}
+      onBlur={(e) => commit(e.target.value)}
+    />
+  );
+}
 
 const FILENAME_TOKENS = [
   { token: '%Y', label: 'Tahun' },
@@ -41,6 +101,7 @@ export function RecordingTab({
   onClearAllRecordings,
   onRecoverDraft,
   onDiscardDraft,
+  onNotify,
 }: {
   recording: RecordingSettings;
   recordings: SavedRecording[];
@@ -58,30 +119,73 @@ export function RecordingTab({
   onClearAllRecordings?: () => Promise<void> | void;
   onRecoverDraft?: (draft: RecordingDraft) => void;
   onDiscardDraft?: (draftId: string) => void;
+  onNotify?: (msg: string) => void;
 }) {
   const [playingId, setPlayingId] = useState<string | null>(null);
   const [playerUrl, setPlayerUrl] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
   const [confirmClearAll, setConfirmClearAll] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const playReqIdRef = useRef(0);
+  const playerUrlRef = useRef<string | null>(null);
+  playerUrlRef.current = playerUrl;
+
+  const webmSupported = useMemo(() => isWebmRecordingSupported(), []);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      if (playerUrl) URL.revokeObjectURL(playerUrl);
+      mountedRef.current = false;
+      playReqIdRef.current += 1;
+      if (playerUrlRef.current) {
+        URL.revokeObjectURL(playerUrlRef.current);
+        playerUrlRef.current = null;
+      }
     };
-  }, [playerUrl]);
+  }, []);
+
+  const stopPlayback = () => {
+    playReqIdRef.current += 1;
+    setPlayingId(null);
+    if (playerUrlRef.current) {
+      URL.revokeObjectURL(playerUrlRef.current);
+      playerUrlRef.current = null;
+    }
+    setPlayerUrl(null);
+  };
 
   const handlePlay = async (rec: SavedRecording) => {
     if (playingId === rec.id) {
-      setPlayingId(null);
-      if (playerUrl) URL.revokeObjectURL(playerUrl);
-      setPlayerUrl(null);
+      stopPlayback();
       return;
     }
-    const blob = await getRecordingBlob(rec.id);
-    if (!blob) return;
-    if (playerUrl) URL.revokeObjectURL(playerUrl);
-    const url = URL.createObjectURL(blob);
+    const reqId = ++playReqIdRef.current;
+    let blob: Blob | null = null;
+    try {
+      blob = await getRecordingBlob(rec.id);
+    } catch {
+      if (mountedRef.current && reqId === playReqIdRef.current) {
+        onNotify?.('Gagal membaca file rekaman dari penyimpanan lokal.');
+      }
+      return;
+    }
+    if (!mountedRef.current || reqId !== playReqIdRef.current) return;
+    if (!blob) {
+      onNotify?.('File rekaman tidak ditemukan.');
+      return;
+    }
+    const playable = blob.type ? blob : new Blob([blob], { type: rec.mimeType || 'audio/mpeg' });
+    const url = URL.createObjectURL(playable);
+    if (!mountedRef.current || reqId !== playReqIdRef.current) {
+      URL.revokeObjectURL(url);
+      return;
+    }
+    if (playerUrlRef.current) {
+      URL.revokeObjectURL(playerUrlRef.current);
+    }
+    playerUrlRef.current = url;
     setPlayerUrl(url);
     setPlayingId(rec.id);
   };
@@ -111,7 +215,9 @@ export function RecordingTab({
             >
               <option value="wav">WAV (Lossless PCM)</option>
               <option value="mp3">MP3 (Web Worker)</option>
-              <option value="webm-opus">WebM / Opus</option>
+              <option value="webm-opus" disabled={!webmSupported}>
+                WebM / Opus{!webmSupported ? ' (tidak didukung browser ini)' : ''}
+              </option>
             </StudioSelect>
           </div>
           <div>
@@ -140,6 +246,12 @@ export function RecordingTab({
             </StudioSelect>
           </div>
         </div>
+
+        {!webmSupported && recording.codec === 'webm-opus' && (
+          <p role="alert" className="text-xs leading-relaxed text-[#FCD34D]">
+            Browser ini tidak mendukung perekaman WebM / Opus. Pilih format MP3 atau WAV sebelum mulai merekam.
+          </p>
+        )}
 
         <div className="space-y-2">
           <FieldLabel htmlFor="rec-tpl" label="Pola nama file" />
@@ -225,13 +337,12 @@ export function RecordingTab({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-1">
           <div>
             <FieldLabel htmlFor="rec-split" label="Pisah file setiap (menit, 0 = nonaktif)" />
-            <StudioInput
+            <DraftNumberInput
               id="rec-split"
-              type="number"
               min={0}
               max={1440}
               value={recording.splitMinutes}
-              onChange={(e) => onChange({ splitMinutes: Math.max(0, Number(e.target.value) || 0) })}
+              onCommit={(v) => onChange({ splitMinutes: v })}
             />
           </div>
           <div className="flex items-end">
@@ -244,24 +355,22 @@ export function RecordingTab({
           </div>
           <div>
             <FieldLabel htmlFor="rec-sig" label="Rekam otomatis saat ada sinyal (detik)" />
-            <StudioInput
+            <DraftNumberInput
               id="rec-sig"
-              type="number"
               min={0}
               max={600}
               value={recording.startOnSignalSec}
-              onChange={(e) => onChange({ startOnSignalSec: Math.max(0, Number(e.target.value) || 0) })}
+              onCommit={(v) => onChange({ startOnSignalSec: v })}
             />
           </div>
           <div>
             <FieldLabel htmlFor="rec-sil" label="Stop otomatis saat hening (detik)" />
-            <StudioInput
+            <DraftNumberInput
               id="rec-sil"
-              type="number"
               min={0}
               max={3600}
               value={recording.stopOnSilenceSec}
-              onChange={(e) => onChange({ stopOnSilenceSec: Math.max(0, Number(e.target.value) || 0) })}
+              onCommit={(v) => onChange({ stopOnSilenceSec: v })}
             />
           </div>
         </div>
@@ -292,14 +401,30 @@ export function RecordingTab({
             confirmLabel="Hapus Semua"
             onConfirm={async () => {
               setConfirmClearAll(false);
-              setPlayingId(null);
-              if (playerUrl) URL.revokeObjectURL(playerUrl);
-              setPlayerUrl(null);
+              setConfirmDeleteId(null);
+              stopPlayback();
               await onClearAllRecordings();
             }}
             onCancel={() => setConfirmClearAll(false)}
           />
         )}
+
+        {confirmDeleteId && (() => {
+          const target = recordings.find((r) => r.id === confirmDeleteId);
+          if (!target) return null;
+          return (
+            <ConfirmBanner
+              message={`Hapus rekaman "${target.filename}"?`}
+              confirmLabel="Hapus"
+              onConfirm={() => {
+                if (playingId === target.id) stopPlayback();
+                setConfirmDeleteId(null);
+                onDeleteRecording(target.id);
+              }}
+              onCancel={() => setConfirmDeleteId(null)}
+            />
+          );
+        })()}
 
         {drafts.length > 0 && onRecoverDraft && onDiscardDraft && (
           <div className="rounded-2xl border border-[#F59E0B]/35 bg-[#1F1A10] p-3.5 space-y-2.5">
@@ -363,9 +488,10 @@ export function RecordingTab({
               src={playerUrl}
               controls
               autoPlay
-              onEnded={() => {
-                setPlayingId(null);
-                setPlayerUrl(null);
+              onEnded={() => stopPlayback()}
+              onError={() => {
+                stopPlayback();
+                onNotify?.('File rekaman tidak dapat diputar atau formatnya tidak didukung browser.');
               }}
               className="w-full h-10"
             />
@@ -476,13 +602,7 @@ export function RecordingTab({
                         </button>
                         <button
                           type="button"
-                          onClick={() => {
-                            if (active) {
-                              setPlayingId(null);
-                              setPlayerUrl(null);
-                            }
-                            onDeleteRecording(rec.id);
-                          }}
+                          onClick={() => setConfirmDeleteId(rec.id)}
                           aria-label={`Hapus ${rec.filename}`}
                           className="flex h-10 w-10 items-center justify-center rounded-lg text-[#9CA3AF] hover:text-[#F87171] hover:bg-white/[0.06]"
                         >

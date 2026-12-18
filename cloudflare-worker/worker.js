@@ -17,6 +17,68 @@ const activeByIp = new Map();
 
 const DO_SLOT_TTL_MS = 120_000;
 const DO_HEARTBEAT_MS = 45_000;
+const WORKER_RATE_BUCKETS = new Map();
+const USED_TICKET_NONCES = new Map();
+const MAX_METADATA_BODY_BYTES = 64 * 1024;
+
+function checkWorkerRateLimit(key, limit, windowMs = 60_000) {
+  const now = Date.now();
+  if (WORKER_RATE_BUCKETS.size > 4000) {
+    for (const [k, v] of WORKER_RATE_BUCKETS) {
+      if (v.resetAt <= now) WORKER_RATE_BUCKETS.delete(k);
+    }
+    if (WORKER_RATE_BUCKETS.size > 4000) {
+      const oldest = WORKER_RATE_BUCKETS.keys().next().value;
+      if (oldest !== undefined) WORKER_RATE_BUCKETS.delete(oldest);
+    }
+  }
+  const entry = WORKER_RATE_BUCKETS.get(key);
+  if (!entry || entry.resetAt <= now) {
+    WORKER_RATE_BUCKETS.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (entry.count >= limit) return false;
+  entry.count += 1;
+  return true;
+}
+
+async function readJsonLimited(request, maxBytes) {
+  const contentLength = request.headers.get('Content-Length');
+  if (contentLength) {
+    const declared = Number(contentLength);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      return { ok: false, status: 413, error: 'Ukuran permintaan terlalu besar.' };
+    }
+  }
+  if (!request.body) {
+    return { ok: false, status: 400, error: 'Body permintaan kosong.' };
+  }
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0;
+  let text = '';
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        return { ok: false, status: 413, error: 'Ukuran permintaan terlalu besar.' };
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+    text += decoder.decode();
+  } catch {
+    return { ok: false, status: 400, error: 'Gagal membaca isi permintaan.' };
+  }
+  try {
+    const data = JSON.parse(text);
+    return { ok: true, data };
+  } catch {
+    return { ok: false, status: 400, error: 'Format JSON tidak valid.' };
+  }
+}
 
 export class RelaySlotCoordinator {
   constructor() {
@@ -105,6 +167,19 @@ export class RelaySlotCoordinator {
       if (this.sessions.has(sessionId)) {
         const prev = this.sessions.get(sessionId);
         this.sessions.set(sessionId, { ip: prev.ip || ip, expiresAt: now + ttlMs });
+      } else if (body.reacquire !== false) {
+        const maxConnections = Math.max(
+          1,
+          Number.parseInt(String(body.maxConnections ?? 1000), 10) || 1000,
+        );
+        const maxPerIp = Math.max(
+          1,
+          Math.min(maxConnections, Number.parseInt(String(body.maxPerIp ?? maxConnections), 10) || maxConnections),
+        );
+        const underIpCap = ip === 'unknown' || this.countIp(ip) < maxPerIp;
+        if (this.sessions.size < maxConnections && underIpCap) {
+          this.sessions.set(sessionId, { ip, expiresAt: now + ttlMs });
+        }
       }
       return json({ ok: true, active: this.sessions.size });
     }
@@ -180,14 +255,21 @@ async function acquireSlot(env, sessionId, clientIp, maxConnections, maxPerIp) {
   return acquireLocalSlot(clientIp, maxConnections, maxPerIp);
 }
 
-async function heartbeatSlot(env, sessionId, clientIp) {
+async function heartbeatSlot(env, sessionId, clientIp, maxConnections, maxPerIp) {
   const stub = getSlotStub(env);
   if (!stub) return null;
   try {
     const res = await stub.fetch('https://slot-coordinator/heartbeat', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessionId, ip: clientIp, ttlMs: DO_SLOT_TTL_MS }),
+      body: JSON.stringify({
+        sessionId,
+        ip: clientIp,
+        ttlMs: DO_SLOT_TTL_MS,
+        maxConnections,
+        maxPerIp,
+        reacquire: true,
+      }),
     });
     const data = await res.json();
     return typeof data?.active === 'number' ? data.active : null;
@@ -312,7 +394,7 @@ function isPrivateIPv6(rawIp) {
   }
   if (g[0] === 0x0064 && g[1] === 0xff9b && (g[2] === 0x0001 || (g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0))) return true;
   if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
-  if (g[0] === 0x2001 && g[1] === 0x0db8) return true;
+  if (g[0] === 0x2001 && (g[1] === 0x0000 || (g[1] & 0xfff0) === 0x0010 || (g[1] & 0xfff0) === 0x0020 || g[1] === 0x0db8)) return true;
   if (g[0] === 0x2002) return true;
   if ((g[0] & 0xfe00) === 0xfc00) return true;
   if ((g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0) return true;
@@ -357,19 +439,45 @@ function clean(val, max = 256) {
   return String(val ?? '').replace(/[\r\n\0]+/g, ' ').trim().slice(0, max);
 }
 
+function cleanSecret(val, max = 256) {
+  return String(val ?? '').replace(/[\r\n\0]+/g, '').slice(0, max);
+}
+
+function cleanUpstreamText(val, max = 160) {
+  return String(val ?? '').replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, max);
+}
+
+function publicError(message) {
+  const err = new Error(message);
+  err.isPublic = true;
+  return err;
+}
+
+function safeWorkerErrorMessage(err, fallback) {
+  if (err && typeof err === 'object') {
+    if (err.isPublic === true && typeof err.message === 'string' && err.message.trim()) {
+      return err.message;
+    }
+    if (err.name === 'TimeoutError' || err.name === 'AbortError') {
+      return 'Waktu tunggu server radio habis.';
+    }
+  }
+  return fallback;
+}
+
 function parseAllowedOrigins(env) {
   return (env.ALLOWED_ORIGINS || '').split(',').map((s) => s.trim()).filter(Boolean);
 }
 
 function isOriginAllowed(request, env) {
+  const origin = (request.headers.get('Origin') || '').trim();
   const allowed = parseAllowedOrigins(env);
-  if (allowed.length === 0 || allowed.includes('*')) return true;
-  const origin = request.headers.get('Origin') || '';
-  return Boolean(origin && allowed.includes(origin));
+  if (allowed.length === 0 || allowed.includes('*')) return origin !== 'null';
+  return Boolean(origin && origin !== 'null' && allowed.includes(origin));
 }
 
 function corsHeaders(request, env) {
-  const origin = request.headers.get('Origin') || '';
+  const origin = (request.headers.get('Origin') || '').trim();
   const allowed = parseAllowedOrigins(env);
   const out = {
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
@@ -379,19 +487,22 @@ function corsHeaders(request, env) {
     'Vary': 'Origin',
   };
   if (allowed.length === 0 || allowed.includes('*')) {
-    out['Access-Control-Allow-Origin'] = origin || '*';
-  } else if (origin && allowed.includes(origin)) {
+    out['Access-Control-Allow-Origin'] = '*';
+  } else if (origin && origin !== 'null' && allowed.includes(origin)) {
     out['Access-Control-Allow-Origin'] = origin;
   }
   return out;
 }
 
-function timingSafeEqualStr(a, b) {
+async function timingSafeEqualStr(a, b) {
   const enc = new TextEncoder();
-  const ab = enc.encode(a);
-  const bb = enc.encode(b);
-  if (ab.length !== bb.length) return false;
-  let diff = 0;
+  const [hashA, hashB] = await Promise.all([
+    crypto.subtle.digest('SHA-256', enc.encode(String(a ?? ''))),
+    crypto.subtle.digest('SHA-256', enc.encode(String(b ?? ''))),
+  ]);
+  const ab = new Uint8Array(hashA);
+  const bb = new Uint8Array(hashB);
+  let diff = ab.length ^ bb.length;
   for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
   return diff === 0;
 }
@@ -405,7 +516,7 @@ function base64UrlEncode(bytes) {
 async function verifyTokenOrTicket(provided, secret) {
   if (!secret) return true;
   if (!provided || typeof provided !== 'string') return false;
-  if (timingSafeEqualStr(provided, secret)) return true;
+  if (await timingSafeEqualStr(provided, secret)) return true;
 
   // Format tiket HMAC sementara dari server ShawtLive: v1.<expUnix>.<nonce>.<sig>
   const parts = provided.split('.');
@@ -422,7 +533,23 @@ async function verifyTokenOrTicket(provided, secret) {
   );
   const data = new TextEncoder().encode(`v1.${parts[1]}.${parts[2]}`);
   const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, data));
-  return timingSafeEqualStr(base64UrlEncode(sig), parts[3]);
+  const valid = await timingSafeEqualStr(base64UrlEncode(sig), parts[3]);
+  if (!valid) return false;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (USED_TICKET_NONCES.size > 2000) {
+    for (const [k, expAt] of USED_TICKET_NONCES) {
+      if (expAt <= nowSec) USED_TICKET_NONCES.delete(k);
+    }
+    if (USED_TICKET_NONCES.size > 2000) {
+      const oldest = USED_TICKET_NONCES.keys().next().value;
+      if (oldest !== undefined) USED_TICKET_NONCES.delete(oldest);
+    }
+  }
+  const nonceKey = `${parts[1]}.${parts[2]}`;
+  const prevExp = USED_TICKET_NONCES.get(nonceKey);
+  if (prevExp && prevExp > nowSec) return false;
+  USED_TICKET_NONCES.set(nonceKey, Math.min(exp, nowSec + 180));
+  return true;
 }
 
 function toBase64(str) {
@@ -442,7 +569,7 @@ function buildIcecastReq(cfg, method) {
   const mount = clean(cfg.mountpoint || '/stream').replace(/\s+/g, '');
   const safeMount = mount.startsWith('/') ? mount : `/${mount}`;
   const user = clean(cfg.username || 'source', 128) || 'source';
-  const pass = clean(cfg.password, 256);
+  const pass = cleanSecret(cfg.password, 256);
   const info = cfg.streamInfo || {};
   const enc = cfg.encoding || {};
   const lines = [];
@@ -460,6 +587,9 @@ function buildIcecastReq(cfg, method) {
   if (info.genre) lines.push(`ice-genre: ${clean(info.genre)}`);
   if (info.description) lines.push(`ice-description: ${clean(info.description)}`);
   if (info.url) lines.push(`ice-url: ${clean(info.url)}`);
+  if (info.irc) lines.push(`ice-irc: ${clean(info.irc)}`);
+  if (info.icq) lines.push(`ice-icq: ${clean(info.icq)}`);
+  if (info.aim) lines.push(`ice-aim: ${clean(info.aim)}`);
   lines.push(`ice-public: ${info.isPublic ? '1' : '0'}`);
   lines.push(`ice-audio-info: bitrate=${Number(enc.bitrate) || 128};channels=${Number(enc.channels) === 1 ? 1 : 2};samplerate=${Number(enc.sampleRate) || 44100}`);
   return `${lines.join('\r\n')}\r\n\r\n`;
@@ -468,7 +598,7 @@ function buildIcecastReq(cfg, method) {
 function buildShoutcastHeaders(cfg) {
   const info = cfg.streamInfo || {};
   const enc = cfg.encoding || {};
-  return [
+  const lines = [
     `content-type:${enc.codec === 'aac' ? 'audio/aacp' : 'audio/mpeg'}`,
     `icy-name:${clean(info.name) || 'ShawtLive Broadcast'}`,
     `icy-genre:${clean(info.genre) || 'Various'}`,
@@ -476,10 +606,12 @@ function buildShoutcastHeaders(cfg) {
     `icy-pub:${info.isPublic ? '1' : '0'}`,
     `icy-br:${Number(enc.bitrate) || 128}`,
     `icy-sr:${Number(enc.sampleRate) || 44100}`,
-    'icy-reset:1',
-    '',
-    '',
-  ].join('\r\n');
+  ];
+  if (info.irc) lines.push(`icy-irc:${clean(info.irc)}`);
+  if (info.icq) lines.push(`icy-icq:${clean(info.icq)}`);
+  if (info.aim) lines.push(`icy-aim:${clean(info.aim)}`);
+  lines.push('icy-reset:1', '', '');
+  return lines.join('\r\n');
 }
 
 async function handleMetadata(request, env, headers) {
@@ -488,12 +620,11 @@ async function handleMetadata(request, env, headers) {
   if (!(await verifyTokenOrTicket(authHeader, env.RELAY_TOKEN))) {
     return new Response(JSON.stringify({ error: 'Token worker tidak valid.' }), { status: 401, headers: jsonHeaders });
   }
-  let body;
-  try {
-    body = await request.json();
-  } catch {
-    return new Response(JSON.stringify({ error: 'Format JSON tidak valid.' }), { status: 400, headers: jsonHeaders });
+  const parsed = await readJsonLimited(request, MAX_METADATA_BODY_BYTES);
+  if (!parsed.ok) {
+    return new Response(JSON.stringify({ error: parsed.error }), { status: parsed.status, headers: jsonHeaders });
   }
+  const body = parsed.data;
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return new Response(JSON.stringify({ error: 'Permintaan tidak valid.' }), { status: 400, headers: jsonHeaders });
   }
@@ -517,12 +648,13 @@ async function handleMetadata(request, env, headers) {
     const rawMount = clean(body.mountpoint || '/stream').replace(/\s+/g, '');
     const mount = rawMount.startsWith('/') ? rawMount : `/${rawMount}`;
     const user = clean(body.username || 'source', 128) || 'source';
-    const pass = clean(body.password, 256);
+    const pass = cleanSecret(body.password, 256);
     reqHeaders.Authorization = `Basic ${toBase64(`${user}:${pass}`)}`;
     url = `${scheme}://${safeHost}:${port}/admin/metadata?mode=updinfo&mount=${encodeURIComponent(mount)}&song=${encodeURIComponent(song)}`;
   } else {
-    const pass = clean(body.password, 256);
-    const sid = Number.isInteger(body.shoutcastSid) && body.shoutcastSid >= 1 ? body.shoutcastSid : 1;
+    const pass = cleanSecret(body.password, 256);
+    const rawSid = Number(body.shoutcastSid ?? 1);
+    const sid = Number.isInteger(rawSid) && rawSid >= 1 ? rawSid : 1;
     url = `${scheme}://${safeHost}:${port}/admin.cgi?pass=${encodeURIComponent(pass)}&sid=${sid}&mode=updinfo&song=${encodeURIComponent(song)}`;
   }
 
@@ -603,6 +735,30 @@ async function readWithTimeout(reader, timeoutMs = 10000) {
   }
 }
 
+async function readHandshakeUntil(reader, decoder, predicate, timeoutMs = 10000, maxBytes = 8192) {
+  const deadline = Date.now() + timeoutMs;
+  let buffer = '';
+  while (true) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      throw new Error('Waktu jabat tangan (handshake) server habis.');
+    }
+    const { value, done } = await readWithTimeout(reader, remaining);
+    if (value && value.byteLength > 0) {
+      buffer += decoder.decode(value, { stream: !done });
+      if (buffer.length > maxBytes) {
+        throw new Error('Respons handshake server terlalu panjang.');
+      }
+      if (predicate(buffer)) return buffer;
+    }
+    if (done) return buffer;
+  }
+}
+
+function isValidProtocol(raw) {
+  return raw === 'icecast' || raw === 'shoutcast1' || raw === 'shoutcast2' || raw === 'radioco';
+}
+
 async function handleWebSocket(request, env, ctx) {
   const policy = getPolicy(env);
   const { maxConnections, maxPendingBytes, maxFrameBytes, maxBytesPerSec, maxFramesPerSec } = policy;
@@ -616,8 +772,6 @@ async function handleWebSocket(request, env, ctx) {
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 
-  const slot = await acquireSlot(env, sessionId, clientIp, maxConnections, maxPerIp);
-
   const pair = new WebSocketPair();
   const [client, server] = Object.values(pair);
   server.accept();
@@ -630,26 +784,8 @@ async function handleWebSocket(request, env, ctx) {
     }
   };
 
-  if (!slot.ok) {
-    if (slot.code === 'IP_LIMIT') {
-      sendJson({
-        type: 'error',
-        code: 'IP_LIMIT',
-        message: `Batas maksimal ${maxPerIp} koneksi bersamaan per alamat IP tercapai.`,
-      });
-      server.close(1013, 'Too many connections from IP');
-    } else {
-      sendJson({
-        type: 'error',
-        code: 'CAPACITY_FULL',
-        message: `Jalur worker penuh (${slot.active}/${maxConnections} sesi aktif).`,
-      });
-      server.close(1013, 'Capacity full');
-    }
-    return new Response(null, { status: 101, webSocket: client });
-  }
-
-  let currentActive = slot.active;
+  let slot = null;
+  let currentActive = 0;
   let released = false;
   let connecting = false;
   let tcpSocket = null;
@@ -686,9 +822,13 @@ async function handleWebSocket(request, env, ctx) {
     }
     if (!released) {
       released = true;
-      const rel = releaseSlot(env, slot.mode, sessionId, clientIp);
-      if (ctx?.waitUntil) ctx.waitUntil(rel);
-      else void rel;
+      if (slot && slot.ok) {
+        const slotMode = slot.mode;
+        slot = null;
+        const rel = releaseSlot(env, slotMode, sessionId, clientIp);
+        if (ctx?.waitUntil) ctx.waitUntil(rel);
+        else void rel;
+      }
     }
     connecting = false;
     ready = false;
@@ -704,7 +844,7 @@ async function handleWebSocket(request, env, ctx) {
       sendJson({ type: 'error', code: 'TIMEOUT', message: 'Tidak ada perintah koneksi yang diterima.' });
       cleanup(1008, 'Idle timeout');
     }
-  }, 15000);
+  }, 10000);
 
   heartbeatTimer = setInterval(() => {
     if (released) return;
@@ -714,32 +854,21 @@ async function handleWebSocket(request, env, ctx) {
     }
   }, 15000);
 
-  if (slot.mode === 'do') {
-    doHeartbeatTimer = setInterval(() => {
-      if (released) return;
-      const hb = heartbeatSlot(env, sessionId, clientIp).then((count) => {
-        if (typeof count === 'number') currentActive = count;
-      });
-      if (ctx?.waitUntil) ctx.waitUntil(hb);
-      else void hb;
-    }, DO_HEARTBEAT_MS);
-  }
-
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
 
   async function openUpstream(cfg) {
     if (isBlockedTarget(cfg.host)) {
-      throw new Error('Alamat host tujuan tidak diizinkan.');
+      throw publicError('Alamat host tujuan tidak diizinkan.');
     }
     const basePort = Number(cfg.port);
     if (!isValidPublicPort(basePort)) {
-      throw new Error('Port server tidak valid atau diblokir.');
+      throw publicError('Port server tidak valid atau diblokir.');
     }
     const isShoutcast = cfg.protocol === 'shoutcast1' || cfg.protocol === 'shoutcast2';
     const targetPort = isShoutcast ? basePort + 1 : basePort;
     if (!isValidPublicPort(targetPort)) {
-      throw new Error('Port sumber (source) server tidak valid atau melebihi 65535.');
+      throw publicError('Port sumber (source) server tidak valid atau melebihi 65535.');
     }
 
     const cleanHost = cfg.host.trim().replace(/^\[|\]$/g, '');
@@ -752,35 +881,40 @@ async function handleWebSocket(request, env, ctx) {
 
     try {
       if (isShoutcast) {
-        const pass = clean(cfg.password, 256);
+        const pass = cleanSecret(cfg.password, 256);
         const user = clean(cfg.username, 128);
         const sid = Number.isInteger(cfg.shoutcastSid) && cfg.shoutcastSid > 1 ? cfg.shoutcastSid : 1;
         const line = cfg.protocol === 'shoutcast2'
           ? `${user ? `${user}:${pass}` : pass}${sid > 1 ? `:#${sid}` : ''}\r\n`
           : `${pass}\r\n`;
         await w.write(encoder.encode(line));
-        const { value } = await readWithTimeout(r, 10000);
-        const resp = value ? decoder.decode(value).slice(0, 8192) : '';
+        const resp = await readHandshakeUntil(r, decoder, (buf) => buf.includes('\n'), 10000, 8192);
         if (!resp.includes('OK2')) {
-          throw new Error(`SHOUTcast menolak password: ${resp.trim() || 'tanpa respons'}`);
+          throw publicError(`SHOUTcast menolak password: ${cleanUpstreamText(resp) || 'tanpa respons'}`);
         }
         await w.write(encoder.encode(buildShoutcastHeaders(cfg)));
       } else {
         const method = cfg.icecastMethod === 'SOURCE' ? 'SOURCE' : 'PUT';
         await w.write(encoder.encode(buildIcecastReq(cfg, method)));
-        const { value } = await readWithTimeout(r, 10000);
-        const resp = value ? decoder.decode(value).slice(0, 8192) : '';
-        if (!/^HTTP\/1\.\d\s+(100|200)\b/.test(resp)) {
-          if (method === 'PUT' && /^HTTP\/1\.\d\s+(400|405|501)\b/.test(resp)) {
+        const resp = await readHandshakeUntil(
+          r,
+          decoder,
+          (buf) => buf.includes('\r\n\r\n') || buf.includes('\n\n') || /^HTTP\/1\.\d\s+\d{3}[^\r\n]*\r?\n/.test(buf),
+          10000,
+          8192,
+        );
+        const firstLine = cleanUpstreamText(resp.split(/\r?\n/)[0] || '');
+        if (!/^HTTP\/1\.\d\s+(100|200)\b/.test(firstLine)) {
+          if (method === 'PUT' && /^HTTP\/1\.\d\s+(400|405|501)\b/.test(firstLine)) {
             r.releaseLock();
             w.releaseLock();
             try { await socket.close(); } catch {}
             return openUpstream({ ...cfg, icecastMethod: 'SOURCE' });
           }
-          if (cfg.protocol === 'radioco' && /401|403/.test(resp)) {
-            throw new Error('Radio.co menolak koneksi. Pastikan jadwal Live Event aktif dan password benar.');
+          if (cfg.protocol === 'radioco' && /401|403/.test(firstLine)) {
+            throw publicError('Radio.co menolak koneksi. Pastikan jadwal Live Event aktif dan password benar.');
           }
-          throw new Error(`Server menolak koneksi: ${resp.split(/\r?\n/)[0] || 'tanpa respons'}`);
+          throw publicError(`Server menolak koneksi: ${firstLine || 'tanpa respons'}`);
         }
       }
     } catch (err) {
@@ -832,7 +966,7 @@ async function handleWebSocket(request, env, ctx) {
       lastActivityAt = now;
 
       if (msg.type === 'ping') {
-        const activeNow = slot.mode === 'local' ? activeSessions : currentActive;
+        const activeNow = slot ? (slot.mode === 'local' ? activeSessions : currentActive) : 0;
         sendJson({ type: 'pong', ts: msg.ts, active: activeNow, max: maxConnections, bytesSent });
         return;
       }
@@ -853,6 +987,20 @@ async function handleWebSocket(request, env, ctx) {
           cleanup(1008, 'Unauthorized');
           return;
         }
+        if (!isValidProtocol(msg.protocol)) {
+          sendJson({ type: 'error', code: 'INVALID_PROTOCOL', message: 'Protokol server tidak valid.' });
+          cleanup(1008, 'Invalid protocol');
+          return;
+        }
+        if (msg.encoding?.mode === 'server-ffmpeg') {
+          sendJson({
+            type: 'error',
+            code: 'NO_FFMPEG',
+            message: 'Cloudflare Worker tidak mendukung transcoding FFmpeg server. Gunakan mode Worker Browser (MP3).',
+          });
+          cleanup(1008, 'Unsupported encoder');
+          return;
+        }
         if (policy.locked) {
           const policyErr = validateLockedEncoding(msg.encoding);
           if (policyErr) {
@@ -864,6 +1012,45 @@ async function handleWebSocket(request, env, ctx) {
             cleanup(1008, 'Policy violation');
             return;
           }
+        }
+        const acquired = await acquireSlot(env, sessionId, clientIp, maxConnections, maxPerIp);
+        if (released) {
+          if (acquired.ok) {
+            const rel = releaseSlot(env, acquired.mode, sessionId, clientIp);
+            if (ctx?.waitUntil) ctx.waitUntil(rel);
+            else void rel;
+          }
+          return;
+        }
+        if (!acquired.ok) {
+          if (acquired.code === 'IP_LIMIT') {
+            sendJson({
+              type: 'error',
+              code: 'IP_LIMIT',
+              message: `Batas maksimal ${maxPerIp} koneksi bersamaan per alamat IP tercapai.`,
+            });
+            cleanup(1013, 'Too many connections from IP');
+          } else {
+            sendJson({
+              type: 'error',
+              code: 'CAPACITY_FULL',
+              message: `Jalur worker penuh (${acquired.active}/${maxConnections} sesi aktif).`,
+            });
+            cleanup(1013, 'Capacity full');
+          }
+          return;
+        }
+        slot = acquired;
+        currentActive = acquired.active;
+        if (slot.mode === 'do') {
+          doHeartbeatTimer = setInterval(() => {
+            if (released) return;
+            const hb = heartbeatSlot(env, sessionId, clientIp, maxConnections, maxPerIp).then((count) => {
+              if (typeof count === 'number') currentActive = count;
+            });
+            if (ctx?.waitUntil) ctx.waitUntil(hb);
+            else void hb;
+          }, DO_HEARTBEAT_MS);
         }
         try {
           const opened = await openUpstream(msg);
@@ -883,7 +1070,7 @@ async function handleWebSocket(request, env, ctx) {
           overLimitStreak = 0;
           sendJson({
             type: 'connected',
-            active: slot.mode === 'local' ? activeSessions : currentActive,
+            active: slot && slot.mode === 'local' ? activeSessions : currentActive,
             max: maxConnections,
             label: env.WORKER_LABEL || DEFAULT_WORKER_LABEL,
             policy,
@@ -893,7 +1080,7 @@ async function handleWebSocket(request, env, ctx) {
             sendJson({
               type: 'error',
               code: 'CONNECT_FAILED',
-              message: err instanceof Error ? err.message : 'Gagal terhubung ke server radio.',
+              message: safeWorkerErrorMessage(err, 'Gagal terhubung ke server radio.'),
             });
             cleanup(1011, 'Connect failed');
           }
@@ -1015,12 +1202,19 @@ export default {
           { status: 403, headers: { ...headers, 'Content-Type': 'application/json' } },
         );
       }
+      const clientIp = (request.headers.get('CF-Connecting-IP') || 'unknown').trim() || 'unknown';
+      if (!checkWorkerRateLimit(`meta:${clientIp}`, 30, 60_000)) {
+        return new Response(
+          JSON.stringify({ error: 'Terlalu banyak permintaan metadata. Coba lagi sebentar.' }),
+          { status: 429, headers: { ...headers, 'Content-Type': 'application/json' } },
+        );
+      }
       try {
         return await handleMetadata(request, env, headers);
-      } catch (err) {
+      } catch {
         return new Response(
-          JSON.stringify({ error: err instanceof Error ? err.message : 'Gagal kirim metadata.' }),
-          { status: 500, headers: { ...headers, 'Content-Type': 'application/json' } },
+          JSON.stringify({ error: 'Gagal mengirim metadata ke server radio tujuan.' }),
+          { status: 502, headers: { ...headers, 'Content-Type': 'application/json' } },
         );
       }
     }
@@ -1028,6 +1222,10 @@ export default {
     if (url.pathname === '/ws') {
       if (!isOriginAllowed(request, env)) {
         return new Response('Origin not allowed', { status: 403, headers });
+      }
+      const clientIp = (request.headers.get('CF-Connecting-IP') || 'unknown').trim() || 'unknown';
+      if (!checkWorkerRateLimit(`ws:${clientIp}`, 30, 60_000)) {
+        return new Response('Too many connection attempts', { status: 429, headers });
       }
       if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
         return new Response('Expected WebSocket upgrade', { status: 426, headers });

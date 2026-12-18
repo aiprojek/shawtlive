@@ -8,6 +8,14 @@
  * - TELEMETRY_ALLOWED_ORIGIN (Text, opsional): domain web tambahan, pisahkan dengan koma
  */
 
+import {
+  checkRateLimit,
+  constantTimeEqual,
+  getClientIp,
+  readStreamTextLimited,
+  readTextLimited,
+} from './_shared.js';
+
 const MAX_BODY_BYTES = 16 * 1024;
 const VALID_CATEGORIES = new Set(['Bug', 'Saran Fitur', 'Pesan']);
 const NATIVE_ORIGINS = new Set([
@@ -18,7 +26,6 @@ const NATIVE_ORIGINS = new Set([
   'https://tauri.localhost',
   'app://-',
   'file://',
-  'null',
 ]);
 
 function cleanSingleLine(raw, maxLen) {
@@ -51,12 +58,13 @@ function parseAllowedOrigins(raw) {
   return String(raw || '')
     .split(',')
     .map((s) => s.trim())
-    .filter((s) => s && s !== '*');
+    .filter((s) => s && s !== '*' && s !== 'null');
 }
 
 function resolveOrigin(request, env) {
   const origin = (request.headers.get('origin') || '').trim();
   if (!origin) return { allowed: true, allowOriginHeader: null };
+  if (origin === 'null') return { allowed: false, allowOriginHeader: null };
   if (NATIVE_ORIGINS.has(origin)) return { allowed: true, allowOriginHeader: origin };
 
   const extras = parseAllowedOrigins(env?.TELEMETRY_ALLOWED_ORIGIN);
@@ -82,6 +90,7 @@ function corsHeaders(allowOriginHeader) {
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
     Vary: 'Origin',
   };
   if (allowOriginHeader) {
@@ -146,18 +155,6 @@ function validatePayload(src) {
   };
 }
 
-async function readTextLimited(request, maxBytes) {
-  const lenHeader = Number(request.headers.get('content-length') || '0');
-  if (Number.isFinite(lenHeader) && lenHeader > maxBytes) {
-    return { ok: false, error: 'payload_too_large' };
-  }
-  const buf = await request.arrayBuffer();
-  if (buf.byteLength > maxBytes) {
-    return { ok: false, error: 'payload_too_large' };
-  }
-  return { ok: true, text: new TextDecoder().decode(buf) };
-}
-
 export async function onRequestOptions({ request, env }) {
   const originCheck = resolveOrigin(request, env);
   if (!originCheck.allowed) {
@@ -168,7 +165,10 @@ export async function onRequestOptions({ request, env }) {
 
 export async function onRequestGet({ request, env }) {
   const originCheck = resolveOrigin(request, env);
-  const allowOrigin = originCheck.allowed ? originCheck.allowOriginHeader : null;
+  if (!originCheck.allowed) {
+    return jsonResponse({ status: 'error', message: 'origin_not_allowed' }, 403, null);
+  }
+  const allowOrigin = originCheck.allowOriginHeader;
   const workerUrl = normalizeWorkerUrl(env?.TELEMETRY_WORKER_URL);
   const workerSecret = String(env?.TELEMETRY_WORKER_SECRET || '').trim();
   const url = new URL(request.url);
@@ -178,23 +178,42 @@ export async function onRequestGet({ request, env }) {
     ok: Boolean(workerUrl),
     configured: Boolean(workerUrl),
     via: workerUrl ? 'worker' : 'none',
-    hasPagesWorkerSecret: Boolean(workerSecret),
   };
 
   if (!deep || !workerUrl) {
     return jsonResponse(summary, 200, allowOrigin);
   }
 
+  const ip = getClientIp(request);
+  if (!checkRateLimit(`tel-deep:${ip}`, 15, 60_000)) {
+    return jsonResponse({ status: 'error', message: 'rate_limited' }, 429, allowOrigin);
+  }
+
+  if (workerSecret) {
+    const supplied = (request.headers.get('x-worker-secret') || '').trim();
+    const matched = supplied.length > 0 && (await constantTimeEqual(supplied, workerSecret));
+    if (!matched) {
+      return jsonResponse({ status: 'error', message: 'unauthorized' }, 403, allowOrigin);
+    }
+  }
+
   try {
     const headers = {};
     if (workerSecret) headers['X-Worker-Secret'] = workerSecret;
-    const res = await fetch(workerUrl, { method: 'GET', headers, redirect: 'manual' });
-    const text = await res.text();
+    const res = await fetch(workerUrl, {
+      method: 'GET',
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(6000),
+    });
+    const read = await readStreamTextLimited(res.body, 16_384, res.headers.get('content-length'));
     let parsed = null;
-    try {
-      parsed = JSON.parse(text);
-    } catch {
-      parsed = null;
+    if (read.ok) {
+      try {
+        parsed = JSON.parse(read.text);
+      } catch {
+        parsed = null;
+      }
     }
     return jsonResponse(
       {
@@ -202,23 +221,12 @@ export async function onRequestGet({ request, env }) {
         ok: res.status === 200 && Boolean(parsed?.configured),
         workerStatus: res.status,
         workerConfigured: Boolean(parsed?.configured),
-        workerRequireSecret: Boolean(parsed?.requireSecret),
-        workerHasSecret: Boolean(parsed?.hasSecret),
-        workerHasGasSecret: Boolean(parsed?.hasGasSecret),
       },
       200,
       allowOrigin,
     );
   } catch {
-    return jsonResponse(
-      {
-        ...summary,
-        ok: false,
-        workerStatus: 502,
-      },
-      200,
-      allowOrigin,
-    );
+    return jsonResponse({ ...summary, ok: false, workerStatus: 502 }, 200, allowOrigin);
   }
 }
 
@@ -226,16 +234,6 @@ export async function onRequestPost({ request, env }) {
   const originCheck = resolveOrigin(request, env);
   if (!originCheck.allowed) {
     return jsonResponse({ status: 'error', message: 'origin_not_allowed' }, 403, null);
-  }
-
-  const workerUrl = normalizeWorkerUrl(env?.TELEMETRY_WORKER_URL);
-  const workerSecret = String(env?.TELEMETRY_WORKER_SECRET || '').trim();
-  if (!workerUrl) {
-    return jsonResponse(
-      { status: 'error', message: 'telemetry_endpoint_not_configured' },
-      503,
-      originCheck.allowOriginHeader,
-    );
   }
 
   const rawRead = await readTextLimited(request, MAX_BODY_BYTES);
@@ -255,6 +253,22 @@ export async function onRequestPost({ request, env }) {
     return jsonResponse({ status: 'error', message: validated.error }, 400, originCheck.allowOriginHeader);
   }
 
+  const ip = getClientIp(request);
+  const isFeedback = validated.payload.action === 'feedback';
+  if (!checkRateLimit(isFeedback ? `tel-fb:${ip}` : `tel-ping:${ip}`, isFeedback ? 5 : 20, 60_000)) {
+    return jsonResponse({ status: 'error', message: 'rate_limited' }, 429, originCheck.allowOriginHeader);
+  }
+
+  const workerUrl = normalizeWorkerUrl(env?.TELEMETRY_WORKER_URL);
+  const workerSecret = String(env?.TELEMETRY_WORKER_SECRET || '').trim();
+  if (!workerUrl) {
+    return jsonResponse(
+      { status: 'error', message: 'telemetry_endpoint_not_configured' },
+      503,
+      originCheck.allowOriginHeader,
+    );
+  }
+
   try {
     const upstreamHeaders = {
       'Content-Type': 'application/json; charset=utf-8',
@@ -267,13 +281,16 @@ export async function onRequestPost({ request, env }) {
       headers: upstreamHeaders,
       body: JSON.stringify(validated.payload),
       redirect: 'manual',
+      signal: AbortSignal.timeout(8000),
     });
-    const text = await upstreamRes.text();
+    const read = await readStreamTextLimited(upstreamRes.body, 16_384, upstreamRes.headers.get('content-length'));
     let data = null;
-    try {
-      data = JSON.parse(text);
-    } catch {
-      data = null;
+    if (read.ok) {
+      try {
+        data = JSON.parse(read.text);
+      } catch {
+        data = null;
+      }
     }
     if (!data || typeof data !== 'object') {
       return jsonResponse(

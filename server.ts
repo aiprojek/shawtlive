@@ -24,8 +24,10 @@ import {
 import type { ConnectPayload, ServerProtocol } from './src/server/icy.ts';
 import {
   formatHostForUrl,
+  isTrustedProxyAddress,
   resolvePublicHost,
   safeHttpRequest,
+  safeServerErrorMessage,
   sanitizePort,
 } from './src/server/ssrf.ts';
 import {
@@ -153,16 +155,27 @@ function checkRateLimit(key: string, limit = 60, windowMs = 60_000): boolean {
 }
 
 function getClientIp(req: http.IncomingMessage): string {
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) {
-    return xff.split(',')[0].trim();
+  const remote = req.socket.remoteAddress || 'unknown';
+  if (isTrustedProxyAddress(remote)) {
+    const xff = req.headers['x-forwarded-for'];
+    if (typeof xff === 'string' && xff.trim()) {
+      const parts = xff.split(',').map((s) => s.trim()).filter(Boolean);
+      if (parts.length > 0) return parts[parts.length - 1];
+    }
   }
-  return req.socket.remoteAddress || 'unknown';
+  return remote;
+}
+
+function timingSafeEqualSecret(a: string, b: string): boolean {
+  const hashA = crypto.createHash('sha256').update(a).digest();
+  const hashB = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(hashA, hashB);
 }
 
 function isAllowedOrigin(req: http.IncomingMessage, opts?: { requireOrigin?: boolean }): boolean {
   const origin = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
   const secFetchSite = typeof req.headers['sec-fetch-site'] === 'string' ? req.headers['sec-fetch-site'] : '';
+  if (origin === 'null') return false;
 
   if (ALLOWED_ORIGINS.length > 0 && !ALLOWED_ORIGINS.includes('*')) {
     if (origin) return ALLOWED_ORIGINS.includes(origin);
@@ -171,13 +184,17 @@ function isAllowedOrigin(req: http.IncomingMessage, opts?: { requireOrigin?: boo
   }
 
   if (!origin) {
-    if (!opts?.requireOrigin) return true;
+    const remote = req.socket.remoteAddress || '';
+    const isLoopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+    if (!opts?.requireOrigin || isLoopback) return true;
     return secFetchSite === 'same-origin';
   }
 
   let originHost = '';
   try {
-    originHost = new URL(origin).host.toLowerCase();
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    originHost = parsed.host.toLowerCase();
   } catch {
     return false;
   }
@@ -186,11 +203,9 @@ function isAllowedOrigin(req: http.IncomingMessage, opts?: { requireOrigin?: boo
   const hostHeader = typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : '';
   if (hostHeader) allowedHosts.add(hostHeader);
   const fwdHost = typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'] : '';
-  if (fwdHost) {
-    for (const h of fwdHost.split(',')) {
-      const cleaned = h.trim().toLowerCase();
-      if (cleaned) allowedHosts.add(cleaned);
-    }
+  if (fwdHost && isTrustedProxyAddress(req.socket.remoteAddress)) {
+    const parts = fwdHost.split(',').map((h) => h.trim().toLowerCase()).filter(Boolean);
+    if (parts.length > 0) allowedHosts.add(parts[parts.length - 1]);
   }
   if (APP_URL_HOST) allowedHosts.add(APP_URL_HOST);
   return allowedHosts.has(originHost);
@@ -221,18 +236,19 @@ setInterval(() => {
 
 function normalizeWorkerHttpUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
-  if (trimmed.startsWith('wss://')) return `https://${trimmed.slice(6)}`;
-  if (trimmed.startsWith('ws://')) return `http://${trimmed.slice(5)}`;
+  if (!trimmed) return '';
+  if (/^wss:\/\//i.test(trimmed)) return `https://${trimmed.slice(6)}`;
+  if (/^ws:\/\//i.test(trimmed)) return `http://${trimmed.slice(5)}`;
+  if (!/^https?:\/\//i.test(trimmed)) return `https://${trimmed}`;
   return trimmed;
 }
 
 function normalizeWorkerWsUrl(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
-  if (trimmed.endsWith('/ws')) {
-    return trimmed.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
-  }
-  const base = trimmed.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
-  return `${base}/ws`;
+  if (!trimmed) return '';
+  let base = trimmed.replace(/^https:\/\//i, 'wss://').replace(/^http:\/\//i, 'ws://');
+  if (!/^wss?:\/\//i.test(base)) base = `wss://${base}`;
+  return base.endsWith('/ws') ? base : `${base}/ws`;
 }
 
 function mintDevWorkerTicket(secret: string): { ticket: string; expiresAt: number } {
@@ -253,7 +269,7 @@ function extractJsonPath(data: unknown, dotPath: string): string {
   let cur: unknown = data;
   for (const part of parts) {
     if (part === '__proto__' || part === 'constructor' || part === 'prototype') return '';
-    if (cur && typeof cur === 'object' && part in (cur as Record<string, unknown>)) {
+    if (cur && typeof cur === 'object' && Object.prototype.hasOwnProperty.call(cur, part)) {
       cur = (cur as Record<string, unknown>)[part];
     } else {
       return '';
@@ -301,7 +317,7 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
       };
 
       const onTimeout = () => fail(new Error('Waktu jabat tangan (handshake) server habis.'));
-      const onError = (err: Error) => fail(new Error(`Gagal terhubung ke server: ${err.message}`));
+      const onError = () => fail(new Error('Gagal terhubung ke server radio.'));
 
       const succeed = () => {
         if (settled) return;
@@ -351,7 +367,7 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
           return;
         }
 
-        if (buffer.includes('\r\n\r\n') || buffer.includes('\n\n') || /^HTTP\/1\.\d\s+\d{3}/.test(buffer)) {
+        if (buffer.includes('\r\n\r\n') || buffer.includes('\n\n') || /^HTTP\/1\.\d\s+\d{3}[^\r\n]*\r?\n/.test(buffer)) {
           const firstLine = buffer.split(/\r?\n/)[0] || '';
           if (/^HTTP\/1\.\d\s+(100|200)\b/.test(firstLine)) {
             succeed();
@@ -373,7 +389,7 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
 
 async function startServer() {
   const app = express();
-  app.set('trust proxy', 1);
+  app.set('trust proxy', (ip: string, hopIndex: number) => hopIndex === 0 && isTrustedProxyAddress(ip));
   app.disable('x-powered-by');
   const applyTelemetryCors = (
     req: express.Request,
@@ -419,6 +435,12 @@ async function startServer() {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Permissions-Policy', 'camera=(), geolocation=(), payment=(), usb=()');
+    if (isProd) {
+      res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; media-src 'self' blob:; worker-src 'self' blob:; connect-src 'self' https: http: wss: ws:; object-src 'none'; base-uri 'self'; form-action 'self'",
+      );
+    }
     next();
   });
 
@@ -429,7 +451,7 @@ async function startServer() {
       return;
     }
     res.setHeader('Cache-Control', 'no-store');
-    if (req.path !== '/register' && req.method !== 'GET' && !isAllowedOrigin(req)) {
+    if (req.path !== '/register' && req.method !== 'GET' && !isAllowedOrigin(req, { requireOrigin: true })) {
       res.status(403).json({ error: 'Asal permintaan (Origin) tidak diizinkan.' });
       return;
     }
@@ -450,6 +472,7 @@ async function startServer() {
         requiresAuth: Boolean(w.token),
       })),
       builtinRelayDisabled: Boolean(DISABLE_BUILTIN_RELAY && DEV_WORKERS.length > 0),
+      builtinRelayAvailable: !(DISABLE_BUILTIN_RELAY && DEV_WORKERS.length > 0),
       path1Policy: PATH1_POLICY,
       builtInRelay: {
         active: activeRelaySessions,
@@ -521,7 +544,7 @@ async function startServer() {
     } catch (err) {
       return {
         ok: false as const,
-        error: err instanceof Error ? err.message : 'Gagal menghubungi Cloudflare Worker.',
+        error: safeServerErrorMessage(err, 'Gagal menghubungi Cloudflare Worker.'),
       };
     }
   };
@@ -632,9 +655,9 @@ async function startServer() {
           sock.destroy();
           reject(new Error(`Timeout menghubungi port ${targetPort}.`));
         });
-        sock.once('error', (err) => {
+        sock.once('error', () => {
           sock.destroy();
-          reject(err);
+          reject(new Error('Gagal terhubung ke server tujuan.'));
         });
       });
 
@@ -647,7 +670,7 @@ async function startServer() {
     } catch (err) {
       res.status(400).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Server tidak dapat dijangkau.',
+        error: safeServerErrorMessage(err, 'Server tidak dapat dijangkau.'),
       });
     }
   });
@@ -691,7 +714,7 @@ async function startServer() {
     } catch (err) {
       res.status(400).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Gagal memperbarui metadata lagu.',
+        error: safeServerErrorMessage(err, 'Gagal memperbarui metadata lagu.'),
       });
     }
   });
@@ -718,7 +741,8 @@ async function startServer() {
         if (protocol === 'icecast' || protocol === 'radioco') {
           targetUrl = `${scheme}://${formattedHost}:${port}/status-json.xsl`;
         } else {
-          const sid = Number(req.body?.shoutcastSid ?? 1) || 1;
+          const rawSid = Number(req.body?.shoutcastSid ?? 1);
+          const sid = Number.isInteger(rawSid) && rawSid >= 1 ? rawSid : 1;
           targetUrl = `${scheme}://${formattedHost}:${port}/stats?sid=${sid}&json=1`;
         }
       }
@@ -727,6 +751,7 @@ async function startServer() {
         timeoutMs: 4500,
         maxBytes: 128 * 1024,
         rejectUnauthorized: req.body?.rejectUnauthorized ?? true,
+        ca: sanitizeCustomCa(req.body?.customCa),
       });
       if (result.status >= 200 && result.status < 300) {
         const listeners = parseListenerCount(protocol, result.text, mount);
@@ -761,7 +786,7 @@ async function startServer() {
     } catch (err) {
       res.status(400).json({
         ok: false,
-        error: err instanceof Error ? err.message : 'Gagal membaca judul lagu dari URL.',
+        error: safeServerErrorMessage(err, 'Gagal membaca judul lagu dari URL.'),
       });
     }
   });
@@ -777,13 +802,16 @@ async function startServer() {
   });
 
   app.get('/api/register', async (req, res) => {
-    applyTelemetryCors(req, res);
+    const { allowed } = applyTelemetryCors(req, res);
+    if (!allowed) {
+      res.status(403).json({ status: 'error', message: 'origin_not_allowed' });
+      return;
+    }
     const deep = req.query.deep === '1';
     const summary = {
       ok: Boolean(TELEMETRY_WORKER_URL),
       configured: Boolean(TELEMETRY_WORKER_URL),
       via: TELEMETRY_WORKER_URL ? ('worker' as const) : ('none' as const),
-      hasServerWorkerSecret: Boolean(TELEMETRY_WORKER_SECRET),
     };
     if (!deep || !TELEMETRY_WORKER_URL) {
       res.json(summary);
@@ -793,6 +821,13 @@ async function startServer() {
     if (!checkRateLimit(`tel-deep:${ip}`, 15, 60_000)) {
       res.status(429).json({ status: 'error', message: 'rate_limited' });
       return;
+    }
+    if (TELEMETRY_WORKER_SECRET) {
+      const supplied = String(req.headers['x-worker-secret'] || '').trim();
+      if (!supplied || !timingSafeEqualSecret(supplied, TELEMETRY_WORKER_SECRET)) {
+        res.status(403).json({ status: 'error', message: 'unauthorized' });
+        return;
+      }
     }
     try {
       const headers: Record<string, string> = {};
@@ -814,9 +849,6 @@ async function startServer() {
         ok: result.status === 200 && Boolean(parsed?.configured),
         workerStatus: result.status,
         workerConfigured: Boolean(parsed?.configured),
-        workerRequireSecret: Boolean(parsed?.requireSecret),
-        workerHasSecret: Boolean(parsed?.hasSecret),
-        workerHasGasSecret: Boolean(parsed?.hasGasSecret),
       });
     } catch {
       res.json({ ...summary, ok: false, workerStatus: 502 });
@@ -1001,6 +1033,7 @@ async function startServer() {
     idleTimer = setTimeout(() => {
       if (!ready && !connecting && !released && ws.readyState === WebSocket.OPEN) {
         sendJson({ type: 'error', code: 'TIMEOUT', message: 'Tidak ada perintah koneksi yang diterima.' });
+        cleanup();
         ws.close(1008, 'Idle timeout');
       }
     }, 15_000);
@@ -1074,6 +1107,7 @@ async function startServer() {
           const protocol = msg.protocol;
           if (!isValidProtocol(protocol)) {
             sendJson({ type: 'error', code: 'INVALID_PROTOCOL', message: 'Protokol server tidak valid.' });
+            cleanup();
             ws.close(1008);
             return;
           }
@@ -1103,6 +1137,7 @@ async function startServer() {
                 code: 'POLICY_VIOLATION',
                 message: `${violation} Beralih ke Jalur 2 untuk setelan bebas.`,
               });
+              cleanup();
               ws.close(1008, 'Policy violation');
               return;
             }
@@ -1113,6 +1148,7 @@ async function startServer() {
               code: 'NO_FFMPEG',
               message: 'FFmpeg tidak tersedia di server. Gunakan mode Worker Browser (MP3).',
             });
+            cleanup();
             ws.close(1011);
             return;
           }
@@ -1141,8 +1177,8 @@ async function startServer() {
             }
             upstream = sock;
 
-            sock.on('error', (err) => {
-              sendJson({ type: 'error', code: 'UPSTREAM_ERROR', message: `Koneksi server terputus: ${err.message}` });
+            sock.on('error', () => {
+              sendJson({ type: 'error', code: 'UPSTREAM_ERROR', message: 'Koneksi server terputus.' });
               cleanup();
               ws.close(1011);
             });
@@ -1163,22 +1199,44 @@ async function startServer() {
                 return;
               }
               ffmpeg = proc;
+              proc.stdin.on('error', () => {
+                if (!released) {
+                  sendJson({ type: 'error', code: 'ENCODER_ERROR', message: 'Pipa input encoder FFmpeg terputus.' });
+                  cleanup();
+                  ws.close(1011);
+                }
+              });
               proc.stdout.on('data', (chunk: Buffer) => {
-                if (upstream && !upstream.destroyed) {
+                if (!upstream || upstream.destroyed || released) return;
+                const ts = Date.now();
+                if (upstream.writableLength + chunk.length <= PATH1_POLICY.maxPendingBytes) {
+                  stallSince = 0;
                   upstream.write(chunk);
                   bytesSent += chunk.length;
+                } else if (!stallSince) {
+                  stallSince = ts;
+                } else if (ts - stallSince >= 15_000) {
+                  sendJson({
+                    type: 'error',
+                    code: 'UPSTREAM_SLOW',
+                    message: 'Server radio tujuan terlalu lambat menerima audio.',
+                  });
+                  cleanup();
+                  ws.close(1011, 'Upstream slow');
                 }
               });
               proc.stderr.on('data', () => {
                 // Jangan kirim detail stderr mentah ke client
               });
               proc.on('error', () => {
-                sendJson({ type: 'error', code: 'ENCODER_ERROR', message: 'Encoder FFmpeg mengalami gangguan.' });
-                cleanup();
-                ws.close(1011);
+                if (!released) {
+                  sendJson({ type: 'error', code: 'ENCODER_ERROR', message: 'Encoder FFmpeg mengalami gangguan.' });
+                  cleanup();
+                  ws.close(1011);
+                }
               });
-              proc.on('close', (code) => {
-                if (!released && code !== 0 && code !== null) {
+              proc.on('close', () => {
+                if (!released) {
                   sendJson({ type: 'error', code: 'ENCODER_EXIT', message: 'Encoder FFmpeg berhenti tak terduga.' });
                   cleanup();
                   ws.close(1011);
@@ -1203,10 +1261,15 @@ async function startServer() {
             });
           } catch (err) {
             if (!released) {
+              const rawMsg = err instanceof Error ? err.message : '';
+              const isSafeMsg =
+                Boolean(rawMsg) &&
+                !/\b(ECONN|ENOTFOUND|ETIMEDOUT|EAI_AGAIN|EHOSTUNREACH|EPIPE|ERR_)\b/i.test(rawMsg) &&
+                !/\b(?:\d{1,3}\.){3}\d{1,3}\b/.test(rawMsg);
               sendJson({
                 type: 'error',
                 code: 'CONNECT_FAILED',
-                message: err instanceof Error ? err.message : 'Gagal terhubung ke server radio.',
+                message: isSafeMsg ? rawMsg : 'Gagal terhubung ke server radio tujuan. Periksa host, port, dan TLS.',
               });
               cleanup();
               ws.close(1011);
@@ -1263,7 +1326,12 @@ async function startServer() {
         rateWindowFrames = 0;
       }
 
-      const targetStream = ffmpeg && !ffmpeg.stdin.destroyed ? ffmpeg.stdin : upstream;
+      const targetStream =
+        sessionMode === 'server-ffmpeg'
+          ? ffmpeg && !ffmpeg.stdin.destroyed && ffmpeg.stdin.writable
+            ? ffmpeg.stdin
+            : null
+          : upstream;
       if (!targetStream || targetStream.destroyed) return;
       if (targetStream.writableLength + buf.length <= PATH1_POLICY.maxPendingBytes) {
         stallSince = 0;

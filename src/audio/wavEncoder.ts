@@ -3,11 +3,21 @@ export function buildWavBlob(
   sampleRate: number,
   channels: 1 | 2,
 ): Blob {
-  let rawBytes = 0;
+  const maxDataBytes = 0xffffffff - 36;
+  const clampedChunks: Array<Uint8Array<ArrayBuffer> | Blob> = [];
+  let dataBytes = 0;
   for (const chunk of pcmChunks) {
-    rawBytes += chunk instanceof Blob ? chunk.size : chunk.byteLength;
+    if (dataBytes >= maxDataBytes) break;
+    const len = chunk instanceof Blob ? chunk.size : chunk.byteLength;
+    const remaining = maxDataBytes - dataBytes;
+    if (len <= remaining) {
+      clampedChunks.push(chunk);
+      dataBytes += len;
+    } else {
+      clampedChunks.push(chunk instanceof Blob ? chunk.slice(0, remaining) : chunk.subarray(0, remaining));
+      dataBytes += remaining;
+    }
   }
-  const dataBytes = Math.min(0xffffffff - 36, rawBytes);
 
   const header = new ArrayBuffer(44);
   const view = new DataView(header);
@@ -33,5 +43,5 @@ export function buildWavBlob(
   writeStr(36, 'data');
   view.setUint32(40, dataBytes, true);
 
-  return new Blob([header, ...pcmChunks], { type: 'audio/wav' });
+  return new Blob([header, ...clampedChunks], { type: 'audio/wav' });
 }

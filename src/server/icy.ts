@@ -53,6 +53,11 @@ export function cleanHeaderValue(raw: unknown, maxLen = 256): string {
   return raw.replace(/[\r\n\0]+/g, ' ').trim().slice(0, maxLen);
 }
 
+export function cleanSecretValue(raw: unknown, maxLen = 256): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/[\r\n\0]+/g, '').slice(0, maxLen);
+}
+
 export function normalizeMountpoint(raw: unknown): string {
   const cleaned = cleanHeaderValue(raw, 200).replace(/\s+/g, '');
   if (!cleaned) return '/stream';
@@ -76,7 +81,7 @@ export function codecMimeType(codec: AudioCodec): string {
 export function buildIcecastHandshake(payload: ConnectPayload, method: 'PUT' | 'SOURCE'): string {
   const mount = normalizeMountpoint(payload.mountpoint);
   const user = cleanHeaderValue(payload.username || 'source', 128) || 'source';
-  const pass = cleanHeaderValue(payload.password, 256);
+  const pass = cleanSecretValue(payload.password, 256);
   const auth = Buffer.from(`${user}:${pass}`, 'utf8').toString('base64');
   const info = payload.streamInfo ?? {};
   const mime = codecMimeType(payload.encoding.codec);
@@ -109,7 +114,7 @@ export function buildIcecastHandshake(payload: ConnectPayload, method: 'PUT' | '
 }
 
 export function buildShoutcastPasswordLine(payload: ConnectPayload): string {
-  const pass = cleanHeaderValue(payload.password, 256);
+  const pass = cleanSecretValue(payload.password, 256);
   const user = cleanHeaderValue(payload.username, 128);
   const rawSid = payload.shoutcastSid ?? 1;
   const sid: number = Number.isInteger(rawSid) && rawSid > 1 ? rawSid : 1;
@@ -142,7 +147,10 @@ export function buildShoutcastHeaders(payload: ConnectPayload): string {
 }
 
 export function explainUpstreamError(protocol: ServerProtocol, rawResponse: string): string {
-  const firstLine = rawResponse.split(/\r?\n/)[0]?.trim() || rawResponse.trim();
+  const firstLine = (rawResponse.split(/\r?\n/)[0] ?? rawResponse)
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .trim()
+    .slice(0, 160);
   if (protocol === 'radioco') {
     if (/401|403|invalid password|unauthorized/i.test(firstLine)) {
       return 'Radio.co menolak koneksi. Pastikan ada jadwal Live Event aktif saat ini dan password/DJ login sudah benar.';
@@ -164,6 +172,11 @@ const ALLOWED_SAMPLE_RATES = new Set([22050, 24000, 32000, 44100, 48000]);
 const ALLOWED_BITRATES = new Set([32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]);
 const ALLOWED_OPUS_BW = new Set(['narrowband', 'mediumband', 'wideband', 'superwideband', 'fullband']);
 const ALLOWED_OPUS_APP = new Set(['audio', 'voip', 'lowdelay']);
+
+function finiteOr(raw: unknown, fallback: number): number {
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : fallback;
+}
 
 export function clampEncoding(raw: Partial<EncodingPayload> | undefined): EncodingPayload {
   const codec: AudioCodec =
@@ -192,12 +205,12 @@ export function clampEncoding(raw: Partial<EncodingPayload> | undefined): Encodi
     channels,
     bitrate,
     bitrateMode: raw?.bitrateMode === 'vbr' || raw?.bitrateMode === 'abr' ? raw.bitrateMode : 'cbr',
-    mp3Quality: Math.min(9, Math.max(0, Math.round(Number(raw?.mp3Quality ?? 3)))),
+    mp3Quality: Math.min(9, Math.max(0, Math.round(finiteOr(raw?.mp3Quality, 3)))),
     mp3StereoMode:
       raw?.mp3StereoMode === 'stereo' || raw?.mp3StereoMode === 'joint'
         ? raw.mp3StereoMode
         : 'auto',
-    vorbisQuality: Math.min(10, Math.max(-1, Number(raw?.vorbisQuality ?? 3))),
+    vorbisQuality: Math.min(10, Math.max(-1, finiteOr(raw?.vorbisQuality, 3))),
     vorbisMinBitrate,
     vorbisMaxBitrate,
     opusApp: ALLOWED_OPUS_APP.has(String(raw?.opusApp))
@@ -210,7 +223,7 @@ export function clampEncoding(raw: Partial<EncodingPayload> | undefined): Encodi
       raw?.aacProfile === 'aac_low' || raw?.aacProfile === 'aac_he' || raw?.aacProfile === 'aac_he_v2'
         ? raw.aacProfile
         : 'auto',
-    flacLevel: Math.min(8, Math.max(0, Math.round(Number(raw?.flacLevel ?? 5)))),
+    flacLevel: Math.min(8, Math.max(0, Math.round(finiteOr(raw?.flacLevel, 5)))),
   };
 }
 
@@ -326,7 +339,7 @@ export function buildMetadataUrl(params: {
   if (params.protocol === 'icecast' || params.protocol === 'radioco') {
     const mount = normalizeMountpoint(params.mountpoint);
     const user = cleanHeaderValue(params.username || 'source', 128) || 'source';
-    const pass = cleanHeaderValue(params.password, 256);
+    const pass = cleanSecretValue(params.password, 256);
     const auth = Buffer.from(`${user}:${pass}`, 'utf8').toString('base64');
     // BUTT 1.47.0: URL-encode mountpoint when submitting a new song
     const qs = `mode=updinfo&mount=${encodeURIComponent(mount)}&song=${encodeURIComponent(song)}`;
@@ -337,7 +350,7 @@ export function buildMetadataUrl(params: {
   }
 
   // SHOUTcast v1 / v2 — BUTT 1.47.0: URL-encode password when submitting a new song
-  const pass = cleanHeaderValue(params.password, 256);
+  const pass = cleanSecretValue(params.password, 256);
   const sid = Number.isInteger(params.shoutcastSid) && (params.shoutcastSid ?? 1) >= 1
     ? params.shoutcastSid
     : 1;

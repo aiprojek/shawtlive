@@ -22,7 +22,7 @@ export interface ProjectLink {
 export const APP_LINKS = {
   developer: {
     name: 'AI Projek',
-    url: 'https://www.aiprojek01.my.id/',
+    url: 'https://aiprojek01.my.id',
     // Opsional: isi email dukungan agar tombol "Buka Aplikasi Email" muncul bila pengiriman masukan gagal.
     supportEmail: '',
   },

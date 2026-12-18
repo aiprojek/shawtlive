@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronUp, Pencil, Play, Square, Trash2, Upload, Volume2, X } from 'lucide-react';
 import { formatDb } from '../utils/config';
 import { SOUNDBOARD_PAD_IDS, type SoundboardPadMeta } from '../utils/localDb';
-import { FieldLabel, SectionHeading } from './ui/Controls';
+import { ConfirmBanner, FieldLabel, SectionHeading } from './ui/Controls';
 
 export function SoundboardPanel({
   pads,
@@ -24,9 +24,10 @@ export function SoundboardPanel({
   onTriggerPad: (padId: string) => void;
 }) {
   const fileRef = useRef<HTMLInputElement | null>(null);
-  const [targetPadId, setTargetPadId] = useState<string | null>(null);
+  const targetPadIdRef = useRef<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftLabel, setDraftLabel] = useState('');
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
   const padMap = new Map(pads.map((p) => [p.id, p]));
 
@@ -65,11 +66,28 @@ export function SoundboardPanel({
         className="hidden"
         onChange={(e) => {
           const f = e.target.files?.[0];
-          if (f && targetPadId) onLoadPad(targetPadId, f);
+          const targetId = targetPadIdRef.current;
+          if (f && targetId) onLoadPad(targetId, f);
           e.target.value = '';
-          setTargetPadId(null);
+          targetPadIdRef.current = null;
         }}
       />
+
+      {confirmDeleteId && (() => {
+        const target = padMap.get(confirmDeleteId);
+        if (!target) return null;
+        return (
+          <ConfirmBanner
+            message={`Hapus audio pad "${target.label}"?`}
+            confirmLabel="Hapus"
+            onConfirm={() => {
+              onDeletePad(target.id);
+              setConfirmDeleteId(null);
+            }}
+            onCancel={() => setConfirmDeleteId(null)}
+          />
+        );
+      })()}
 
       <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
         {SOUNDBOARD_PAD_IDS.map((padId, idx) => {
@@ -83,7 +101,7 @@ export function SoundboardPanel({
                 key={padId}
                 type="button"
                 onClick={() => {
-                  setTargetPadId(padId);
+                  targetPadIdRef.current = padId;
                   fileRef.current?.click();
                 }}
                 className="flex min-h-[88px] flex-col items-center justify-center gap-1.5 rounded-xl border border-dashed border-white/[0.14] bg-[#101215] p-3 text-xs text-[#8B92A0] hover:border-white/[0.28] hover:text-[#E5E7EB] transition-colors touch-manipulation"
@@ -179,7 +197,7 @@ export function SoundboardPanel({
                   <button
                     type="button"
                     onClick={() => {
-                      setTargetPadId(padId);
+                      targetPadIdRef.current = padId;
                       fileRef.current?.click();
                     }}
                     aria-label={`Ganti audio ${pad.label}`}
@@ -189,7 +207,7 @@ export function SoundboardPanel({
                   </button>
                   <button
                     type="button"
-                    onClick={() => onDeletePad(padId)}
+                    onClick={() => setConfirmDeleteId(padId)}
                     aria-label={`Hapus ${pad.label}`}
                     className="flex h-7 w-7 items-center justify-center rounded-lg text-[#8B92A0] hover:text-[#F87171] hover:bg-white/[0.06]"
                   >

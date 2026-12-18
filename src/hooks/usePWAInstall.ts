@@ -58,65 +58,95 @@ export function usePwaStatus() {
   };
 }
 
+let deferredPromptState: BeforeInstallPromptEvent | null = null;
+let isInstalledState = false;
+let isIOSState = false;
+let installListenersInitialized = false;
+const installListeners = new Set<() => void>();
+
+function notifyInstallListeners() {
+  installListeners.forEach((fn) => fn());
+}
+
+function initInstallListeners() {
+  if (installListenersInitialized || typeof window === 'undefined') return;
+  installListenersInitialized = true;
+
+  const mq = window.matchMedia?.('(display-mode: standalone)');
+  const checkInstalled = () => {
+    const next =
+      Boolean(mq?.matches) ||
+      Boolean(window.matchMedia?.('(display-mode: window-controls-overlay)').matches) ||
+      (window.navigator as unknown as { standalone?: boolean }).standalone === true;
+    if (next !== isInstalledState) {
+      isInstalledState = next;
+      notifyInstallListeners();
+    }
+  };
+  isInstalledState =
+    Boolean(mq?.matches) ||
+    Boolean(window.matchMedia?.('(display-mode: window-controls-overlay)').matches) ||
+    (window.navigator as unknown as { standalone?: boolean }).standalone === true;
+
+  const ua = window.navigator.userAgent.toLowerCase();
+  isIOSState =
+    /iphone|ipad|ipod/.test(ua) ||
+    (window.navigator.platform === 'MacIntel' && window.navigator.maxTouchPoints > 1);
+
+  window.addEventListener('beforeinstallprompt', (e: Event) => {
+    e.preventDefault();
+    deferredPromptState = e as BeforeInstallPromptEvent;
+    notifyInstallListeners();
+  });
+
+  window.addEventListener('appinstalled', () => {
+    isInstalledState = true;
+    deferredPromptState = null;
+    notifyInstallListeners();
+  });
+
+  mq?.addEventListener?.('change', checkInstalled);
+}
+
+if (typeof window !== 'undefined') {
+  initInstallListeners();
+}
+
 export function usePWAInstall() {
-  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
-  const [isInstalled, setIsInstalled] = useState(false);
-  const [isIOS, setIsIOS] = useState(false);
+  const [, setTick] = useState(0);
 
   useEffect(() => {
-    const mq = window.matchMedia('(display-mode: standalone)');
-    const checkInstalled = () => {
-      const standalone =
-        mq.matches ||
-        window.matchMedia('(display-mode: window-controls-overlay)').matches ||
-        (window.navigator as unknown as { standalone?: boolean }).standalone === true;
-      setIsInstalled(standalone);
-    };
-    checkInstalled();
-
-    const ua = window.navigator.userAgent.toLowerCase();
-    const isIOSDevice =
-      /iphone|ipad|ipod/.test(ua) ||
-      (window.navigator.platform === 'MacIntel' && window.navigator.maxTouchPoints > 1);
-    setIsIOS(isIOSDevice);
-
-    const handleBeforeInstallPrompt = (e: Event) => {
-      e.preventDefault();
-      setDeferredPrompt(e as BeforeInstallPromptEvent);
-    };
-
-    const handleAppInstalled = () => {
-      setIsInstalled(true);
-      setDeferredPrompt(null);
-    };
-
-    window.addEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-    window.addEventListener('appinstalled', handleAppInstalled);
-    mq.addEventListener?.('change', checkInstalled);
-
+    initInstallListeners();
+    const onChange = () => setTick((n) => n + 1);
+    installListeners.add(onChange);
     return () => {
-      window.removeEventListener('beforeinstallprompt', handleBeforeInstallPrompt);
-      window.removeEventListener('appinstalled', handleAppInstalled);
-      mq.removeEventListener?.('change', checkInstalled);
+      installListeners.delete(onChange);
     };
   }, []);
 
   const install = useCallback(async () => {
-    if (!deferredPrompt) return false;
-    await deferredPrompt.prompt();
-    const { outcome } = await deferredPrompt.userChoice;
-    if (outcome === 'accepted') {
-      setIsInstalled(true);
-      setDeferredPrompt(null);
-      return true;
+    const promptEvent = deferredPromptState;
+    if (!promptEvent) return false;
+    deferredPromptState = null;
+    notifyInstallListeners();
+    try {
+      await promptEvent.prompt();
+      const { outcome } = await promptEvent.userChoice;
+      if (outcome === 'accepted') {
+        isInstalledState = true;
+        notifyInstallListeners();
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
     }
-    return false;
-  }, [deferredPrompt]);
+  }, []);
 
   return {
-    isInstallable: Boolean(deferredPrompt),
-    isInstalled,
-    isIOS,
+    isInstallable: Boolean(deferredPromptState),
+    isInstalled: isInstalledState,
+    isIOS: isIOSState,
     install,
   };
 }

@@ -13,7 +13,7 @@ export interface EncryptedConfigEnvelope {
 export const CONFIG_CRYPTO_ITERATIONS = 310_000;
 export const CONFIG_CRYPTO_MIN_ITERATIONS = 100_000;
 export const CONFIG_CRYPTO_MAX_ITERATIONS = 2_000_000;
-export const CONFIG_CRYPTO_MIN_PASSPHRASE = 6;
+export const CONFIG_CRYPTO_MIN_PASSPHRASE = 8;
 const SALT_BYTES = 16;
 const IV_BYTES = 12;
 
