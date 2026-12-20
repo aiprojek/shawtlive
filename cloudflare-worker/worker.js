@@ -621,26 +621,27 @@ function inspectWorkerMetadataResponse(protocol, status, bodyText) {
     if (status === 401 || status === 403) {
       return {
         ok: false,
+        fatal: true,
         reason: `Otentikasi pembaruan judul ditolak server (HTTP ${status}). Periksa password/username admin atau source.`,
       };
     }
-    return { ok: false, reason: `Server menolak pembaruan lagu (HTTP ${status}).` };
+    return { ok: false, fatal: false, reason: `Server menolak pembaruan lagu (HTTP ${status}).` };
   }
   if (protocol === 'shoutcast1' || protocol === 'shoutcast2') {
     const text = String(bodyText || '');
     if (
       /\b(invalid password|invalid administrator password|wrong password|unauthorized|not authorized|access denied)\b/i.test(text)
     ) {
-      return { ok: false, reason: 'Password admin/source SHOUTcast ditolak saat memperbarui judul lagu.' };
+      return { ok: false, fatal: true, reason: 'Password admin/source SHOUTcast ditolak saat memperbarui judul lagu.' };
     }
     if (/\b(stream not found|no such stream|invalid sid|unknown stream)\b/i.test(text)) {
-      return { ok: false, reason: 'Stream ID (SID) SHOUTcast tidak ditemukan atau belum aktif.' };
+      return { ok: false, fatal: true, reason: 'Stream ID (SID) SHOUTcast tidak ditemukan atau belum aktif.' };
     }
     if (/<form\b/i.test(text) && /type\s*=\s*["']?password["']?/i.test(text)) {
-      return { ok: false, reason: 'SHOUTcast meminta login admin (password ditolak untuk pembaruan judul).' };
+      return { ok: false, fatal: true, reason: 'SHOUTcast meminta login admin (password ditolak untuk pembaruan judul).' };
     }
   }
-  return { ok: true };
+  return { ok: true, fatal: false };
 }
 
 async function sendHttpMetadataOverSocket({ hostname, hostHeader, port, tls, pathAndQuery, extraHeaders }) {
@@ -682,7 +683,7 @@ async function sendHttpMetadataOverSocket({ hostname, hostHeader, port, tls, pat
     const head = headerEnd >= 0 ? raw.slice(0, headerEnd) : raw;
     const bodyText = headerEnd >= 0 ? raw.slice(headerEnd + 4) : '';
     const statusLine = head.split(/\r?\n/)[0] || '';
-    const match = statusLine.match(/HTTP\/\d\.\d\s+(\d{3})/i);
+    const match = statusLine.match(/^(?:HTTP\/\d\.\d|ICY)\s+(\d{3})/i);
     if (!match) {
       throw new Error('Respons HTTP server tidak valid.');
     }
@@ -744,23 +745,21 @@ async function sendMetadataToUpstream(params, { preferSocket = false } = {}) {
         path: `/admin.cgi?pass=${encodeURIComponent(combined)}&sid=${sid}&mode=updinfo&song=${encSong}`,
         headers: { 'User-Agent': ua },
       });
-      candidates.push({
-        path: `/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
-        headers: { Authorization: `Basic ${toBase64(combined)}`, 'User-Agent': ua },
-      });
     }
     candidates.push({
       path: `/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
       headers: { 'User-Agent': ua },
     });
-    candidates.push({
-      path: `/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
-      headers: { Authorization: `Basic ${toBase64(`admin:${pass}`)}`, 'User-Agent': ua },
-    });
     if (protocol === 'shoutcast1' || sid === 1) {
       candidates.push({
         path: `/admin.cgi?mode=updinfo&pass=${encPass}&song=${encSong}`,
         headers: { 'User-Agent': ua },
+      });
+    } else if (protocol === 'shoutcast2' && user) {
+      const combined = `${user}:${pass}`;
+      candidates.push({
+        path: `/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
+        headers: { Authorization: `Basic ${toBase64(combined)}`, 'User-Agent': ua },
       });
     }
   }
@@ -814,6 +813,9 @@ async function sendMetadataToUpstream(params, { preferSocket = false } = {}) {
       }
       lastStatus = status;
       lastError = check.reason || `Server menolak pembaruan lagu (HTTP ${status}).`;
+      if (check.fatal || status === 401 || status === 403 || (status >= 200 && status < 300)) {
+        return { ok: false, status: lastStatus, error: lastError };
+      }
     }
   }
 
@@ -834,7 +836,7 @@ async function handleMetadata(request, env, headers) {
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
     return new Response(JSON.stringify({ ok: false, error: 'Permintaan tidak valid.' }), { status: 400, headers: jsonHeaders });
   }
-  const result = await sendMetadataToUpstream(body, { preferSocket: false });
+  const result = await sendMetadataToUpstream(body, { preferSocket: true });
   if (result.ok) {
     return new Response(JSON.stringify({ ok: true, status: result.status }), {
       status: 200,

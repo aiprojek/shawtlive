@@ -7,9 +7,9 @@ export const APP_DESCRIPTION =
  * Selaraskan nilai ini dengan field "version" di package.json dan README.md setiap kali merilis versi baru.
  * Mengikuti Semantic Versioning 2.0.0 (lihat bagian Standar Pemversian di README.md).
  */
-export const APP_VERSION = '1.0.1';
+export const APP_VERSION = '1.0.2';
 export const APP_RELEASE_DATE = '20 Desember 2026';
-export const WORKER_COMPAT_VERSION = '1.1';
+export const WORKER_COMPAT_VERSION = '1.2';
 
 export interface ProjectLink {
   label: string;
@@ -70,6 +70,26 @@ export interface ReleaseNote {
 }
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
+  {
+    version: '1.0.2',
+    date: '20 Des 2026',
+    title: 'Penyempurnaan Respons Metadata SHOUTcast & Pencocokan ID',
+    workerUpdated: true,
+    items: [
+      {
+        kind: 'Perbaikan',
+        text: 'Worker kini menerima baris status "ICY 200 OK" dari server SHOUTcast DNAS v1 saat pembaruan judul lagu melalui soket TCP.',
+      },
+      {
+        kind: 'Perbaikan',
+        text: 'Loop percobaan kredensial metadata SHOUTcast di Worker dibatasi maksimal 3 kandidat dan langsung berhenti saat password/login ditolak (401/403) atau SID tidak ditemukan agar IP Worker tidak diblokir DNAS.',
+      },
+      {
+        kind: 'Perbaikan',
+        text: 'Endpoint fallback /metadata di Worker langsung memakai soket TCP agar port kustom SHOUTcast/Icecast tidak terabaikan di Cloudflare, serta pencocokan balasan metadata_result di klien kini ketat berdasar ID permintaan.',
+      },
+    ],
+  },
   {
     version: '1.0.1',
     date: '20 Des 2026',

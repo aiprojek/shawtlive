@@ -1669,21 +1669,18 @@ export class ShawtAudioEngine {
 
         if (msg.type === 'metadata_result') {
           const reqId = typeof msg.id === 'string' ? msg.id : '';
-          let entryKey = reqId && this.pendingMetadataResolvers.has(reqId) ? reqId : '';
-          if (!entryKey && this.pendingMetadataResolvers.size > 0) {
-            entryKey = this.pendingMetadataResolvers.keys().next().value ?? '';
+          if (!reqId || !this.pendingMetadataResolvers.has(reqId)) {
+            return;
           }
-          if (entryKey) {
-            const pending = this.pendingMetadataResolvers.get(entryKey);
-            this.pendingMetadataResolvers.delete(entryKey);
-            if (pending) {
-              clearTimeout(pending.timer);
-              pending.resolve({
-                ok: Boolean(msg.ok),
-                status: typeof msg.status === 'number' ? msg.status : undefined,
-                error: typeof msg.error === 'string' ? msg.error : undefined,
-              });
-            }
+          const pending = this.pendingMetadataResolvers.get(reqId);
+          this.pendingMetadataResolvers.delete(reqId);
+          if (pending) {
+            clearTimeout(pending.timer);
+            pending.resolve({
+              ok: Boolean(msg.ok),
+              status: typeof msg.status === 'number' ? msg.status : undefined,
+              error: typeof msg.error === 'string' ? msg.error : undefined,
+            });
           }
           return;
         }
