@@ -184,6 +184,10 @@ export class ShawtAudioEngine {
   private whipDest: MediaStreamAudioDestinationNode | null = null;
   private recMediaDest: MediaStreamAudioDestinationNode | null = null;
   private silentSink: GainNode | null = null;
+  private keepaliveDest: MediaStreamAudioDestinationNode | null = null;
+  private keepaliveGain: GainNode | null = null;
+  private keepaliveOsc: OscillatorNode | null = null;
+  private keepaliveAudioEl: HTMLAudioElement | null = null;
 
   // Streaming state
   private ws: WebSocket | null = null;
@@ -192,12 +196,15 @@ export class ShawtAudioEngine {
   private pingTimer: number | null = null;
   private initialPingTimer: number | null = null;
   private batchTimer: number | null = null;
+  private bytesWatchdogTimer: number | null = null;
   private whipStatsTimer: number | null = null;
   private pendingStreamChunks: Uint8Array<ArrayBuffer>[] = [];
   private pendingStreamBytes = 0;
   private configuredBufferSize: AudioSettings['bufferSize'] = 4096;
   private activeBufferSizeOverride: AudioSettings['bufferSize'] | null = null;
   private lastBytesEmitTs = 0;
+  private lastStreamFlushTs = 0;
+  private lastPingSentTs = 0;
   private bytesSent = 0;
   private isStreaming = false;
   private broadcastAttemptId = 0;
@@ -261,6 +268,54 @@ export class ShawtAudioEngine {
     }
   }
 
+  private startBackgroundKeepalive(): void {
+    if (!this.ctx || this.ctx.state === 'closed') return;
+    if (this.ctx.state === 'suspended') {
+      void this.ctx.resume().catch(() => {});
+    }
+    if (this.keepaliveDest && this.keepaliveGain && !this.keepaliveOsc) {
+      try {
+        const osc = this.ctx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.value = 20;
+        osc.connect(this.keepaliveGain);
+        osc.start();
+        this.keepaliveOsc = osc;
+      } catch {
+        // ignore
+      }
+    }
+    if (this.keepaliveAudioEl && this.keepaliveAudioEl.paused) {
+      this.keepaliveAudioEl.play().catch(() => {});
+    }
+  }
+
+  private stopBackgroundKeepaliveIfIdle(): void {
+    if (this.isStreaming || this.isRecording) return;
+    if (this.keepaliveAudioEl && !this.keepaliveAudioEl.paused) {
+      try {
+        this.keepaliveAudioEl.pause();
+      } catch {
+        // ignore
+      }
+    }
+    if (this.keepaliveOsc) {
+      try {
+        this.keepaliveOsc.stop();
+        this.keepaliveOsc.disconnect();
+      } catch {
+        // ignore
+      }
+      this.keepaliveOsc = null;
+    }
+  }
+
+  ensureBackgroundKeepalive(): void {
+    if (this.isStreaming || this.isRecording) {
+      this.startBackgroundKeepalive();
+    }
+  }
+
   async ensureInitialized(config: ShawtConfig, requestMic = true): Promise<void> {
     if (!this.ctx || this.ctx.state === 'closed') {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -276,6 +331,11 @@ export class ShawtAudioEngine {
           `Perangkat tidak mendukung ${config.audio.sampleRate} Hz secara langsung; menggunakan ${this.ctx.sampleRate} Hz bawaan perangkat.`,
         );
       }
+      this.ctx.onstatechange = () => {
+        if ((this.isStreaming || this.isRecording) && this.ctx && this.ctx.state === 'suspended') {
+          void this.ctx.resume().catch(() => {});
+        }
+      };
       this.workletLoaded = false;
     }
 
@@ -414,6 +474,18 @@ export class ShawtAudioEngine {
     this.monitorAudioEl.autoplay = false;
     this.monitorAudioEl.srcObject = this.monitorDest.stream;
 
+    // Sub-audible background keepalive stream (isolated from mixBus/stream/record)
+    // so mobile/desktop browsers keep MediaSession, AudioContext, and WebSocket active when minimized.
+    this.keepaliveDest = ctx.createMediaStreamDestination();
+    this.keepaliveGain = ctx.createGain();
+    this.keepaliveGain.gain.value = 0.00002;
+    this.keepaliveGain.connect(this.keepaliveDest);
+    this.keepaliveAudioEl = document.createElement('audio');
+    this.keepaliveAudioEl.loop = true;
+    this.keepaliveAudioEl.setAttribute('playsinline', '');
+    this.keepaliveAudioEl.volume = 1;
+    this.keepaliveAudioEl.srcObject = this.keepaliveDest.stream;
+
     // Record branch
     this.recordDspGain = ctx.createGain();
     this.recordDryGain = ctx.createGain();
@@ -484,6 +556,13 @@ export class ShawtAudioEngine {
         }
       }
       this.primaryStream = stream;
+      stream.getAudioTracks().forEach((track) => {
+        track.onended = () => {
+          if (this.primaryStream === stream && this.isStreaming) {
+            this.callbacks.onLog('warn', 'Perangkat mikrofon utama terputus di tengah siaran.');
+          }
+        };
+      });
       this.primarySource = this.ctx.createMediaStreamSource(stream);
       this.primarySource.connect(this.primaryGain);
       this.callbacks.onLog('info', `Mikrofon utama aktif (${this.ctx.sampleRate} Hz).`);
@@ -1075,6 +1154,7 @@ export class ShawtAudioEngine {
     await this.stopBroadcast(true);
     const attemptId = ++this.broadcastAttemptId;
     this.bytesSent = 0;
+    this.startBackgroundKeepalive();
     const { server } = args;
 
     if (server.type === 'whip') {
@@ -1431,6 +1511,7 @@ export class ShawtAudioEngine {
           settled = true;
           this.activeStreamEngine = eff.engine;
           this.configuredBufferSize = audio.bufferSize;
+          this.startBackgroundKeepalive();
           this.startStreamWorker(eff);
           this.isStreaming = true;
           const active = Number(msg.active ?? 0);
@@ -1450,11 +1531,33 @@ export class ShawtAudioEngine {
           });
           const sendPing = () => {
             if (ws.readyState === WebSocket.OPEN) {
-              ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+              const now = Date.now();
+              if (now - this.lastPingSentTs < Math.max(1500, eff.pingIntervalMs * 0.6)) return;
+              this.lastPingSentTs = now;
+              ws.send(JSON.stringify({ type: 'ping', ts: now }));
             }
           };
+          this.lastPingSentTs = 0;
           this.initialPingTimer = window.setTimeout(sendPing, 1500);
           this.pingTimer = window.setInterval(sendPing, eff.pingIntervalMs);
+          if (this.bytesWatchdogTimer !== null) {
+            clearTimeout(this.bytesWatchdogTimer);
+          }
+          this.bytesWatchdogTimer = window.setTimeout(() => {
+            this.bytesWatchdogTimer = null;
+            if (!this.isStreaming || this.ws !== ws) return;
+            if (this.bytesSent === 0) {
+              this.startBackgroundKeepalive();
+              this.streamWorklet?.port.postMessage({
+                type: 'config',
+                bufferSize: eff.bufferSize,
+                captureEnabled: true,
+              });
+              if (this.ctx?.state === 'suspended') {
+                this.callbacks.onLog('warn', 'Audio browser tertahan; mencoba mengaktifkan ulang agar data suara terkirim.');
+              }
+            }
+          }, 4000);
           resolve();
           return;
         }
@@ -1529,6 +1632,7 @@ export class ShawtAudioEngine {
     this.pendingStreamChunks = [];
     this.pendingStreamBytes = 0;
     this.lastBytesEmitTs = Date.now();
+    this.lastStreamFlushTs = Date.now();
     this.activeBufferSizeOverride = eff.locked ? eff.bufferSize : null;
 
     const worker = new Worker(new URL('./encoderWorker.ts', import.meta.url), { type: 'module' });
@@ -1550,6 +1654,7 @@ export class ShawtAudioEngine {
       }
       this.pendingStreamChunks = [];
       this.pendingStreamBytes = 0;
+      this.lastStreamFlushTs = Date.now();
 
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
         // Backpressure guard: drop batch if socket send queue exceeds per-slot cap
@@ -1585,6 +1690,20 @@ export class ShawtAudioEngine {
         this.callbacks.onStreamState({ status: 'error', error: errMsg });
         return;
       }
+      if (msg?.type === 'flushTick') {
+        flushBatch();
+        return;
+      }
+      if (msg?.type === 'pingTick') {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isStreaming) {
+          const now = Date.now();
+          if (now - this.lastPingSentTs >= Math.max(1500, eff.pingIntervalMs * 0.6)) {
+            this.lastPingSentTs = now;
+            this.ws.send(JSON.stringify({ type: 'ping', ts: now }));
+          }
+        }
+        return;
+      }
       if (msg?.type === 'recycle') {
         this.forwardRecycle(this.streamWorklet, msg.left, msg.right);
         return;
@@ -1597,7 +1716,10 @@ export class ShawtAudioEngine {
         }
         this.pendingStreamChunks.push(u8);
         this.pendingStreamBytes += u8.byteLength;
-        if (this.pendingStreamBytes >= maxFlushBytes) {
+        if (
+          this.pendingStreamBytes >= maxFlushBytes ||
+          Date.now() - this.lastStreamFlushTs >= eff.batchMs
+        ) {
           flushBatch();
         }
       }
@@ -1612,6 +1734,8 @@ export class ShawtAudioEngine {
       targetSampleRate: eff.sampleRate,
       channels: eff.channels,
       bitrate: eff.bitrate,
+      batchMs: eff.batchMs,
+      pingIntervalMs: eff.pingIntervalMs,
     });
 
     this.streamWorklet?.port.postMessage({
@@ -1631,6 +1755,10 @@ export class ShawtAudioEngine {
       captureEnabled: false,
       bufferSize: this.configuredBufferSize,
     });
+    if (this.bytesWatchdogTimer !== null) {
+      clearTimeout(this.bytesWatchdogTimer);
+      this.bytesWatchdogTimer = null;
+    }
     if (this.batchTimer !== null) {
       clearInterval(this.batchTimer);
       this.batchTimer = null;
@@ -1662,6 +1790,7 @@ export class ShawtAudioEngine {
       }
       this.ws = null;
     }
+    this.stopBackgroundKeepaliveIfIdle();
   }
 
   async stopBroadcast(silent = false): Promise<void> {
@@ -1977,6 +2106,7 @@ export class ShawtAudioEngine {
     }
     this.isRecording = true;
     this.activeRecSession = session;
+    this.startBackgroundKeepalive();
     if (session.worker) {
       this.recordWorklet?.port.postMessage({ type: 'config', captureEnabled: true });
     }
@@ -2013,6 +2143,7 @@ export class ShawtAudioEngine {
     } else {
       this.recordWorklet?.port.postMessage({ type: 'config', captureEnabled: false });
     }
+    this.stopBackgroundKeepaliveIfIdle();
     if (session) {
       await this.finalizeRecSession(session);
     }
@@ -2074,6 +2205,11 @@ export class ShawtAudioEngine {
   async dispose(): Promise<void> {
     await this.stopBroadcast(true);
     if (this.isRecording) await this.stopRecording();
+    this.stopBackgroundKeepaliveIfIdle();
+    if (this.keepaliveAudioEl) {
+      this.keepaliveAudioEl.srcObject = null;
+      this.keepaliveAudioEl = null;
+    }
     if (this.pendingRecFinalizations.size > 0) {
       await Promise.allSettled([...this.pendingRecFinalizations]);
     }
@@ -2083,6 +2219,7 @@ export class ShawtAudioEngine {
     this.secondaryStream?.getTracks().forEach((t) => t.stop());
     if (this.deckObjectUrl) URL.revokeObjectURL(this.deckObjectUrl);
     if (this.ctx && this.ctx.state !== 'closed') {
+      this.ctx.onstatechange = null;
       await this.ctx.close().catch(() => {});
     }
     this.ctx = null;

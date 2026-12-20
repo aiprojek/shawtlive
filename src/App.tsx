@@ -244,10 +244,13 @@ export default function App() {
 
   const [currentSong, setCurrentSong] = useState('');
   const [currentRawSong, setCurrentRawSong] = useState('');
+  const currentRawSongRef = useRef(currentRawSong);
+  currentRawSongRef.current = currentRawSong;
   const [songFileName, setSongFileName] = useState('');
   const songFileHandleRef = useRef<FileHandleLike | null>(null);
   const lastAutoSongRef = useRef('');
   const songDelayTimerRef = useRef<number | null>(null);
+  const initialSongSyncTimerRef = useRef<number | null>(null);
 
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [toast, setToast] = useState<string | null>(null);
@@ -307,6 +310,10 @@ export default function App() {
     isRecording,
     title: currentSong,
     stationName: activeStreamInfo?.name || activeServer?.name || APP_NAME,
+    onKeepaliveResume: () => {
+      engineRef.current?.ensureBackgroundKeepalive();
+      void engineRef.current?.resumeIfSuspended();
+    },
   });
 
   const showToast = useCallback((msg: string) => {
@@ -516,6 +523,11 @@ export default function App() {
       });
       if (!srv || srv.type === 'whip' || !srv.host.trim() || !navigator.onLine) {
         addLog('info', `Judul lokal diperbarui: ${formatted}`);
+        return;
+      }
+      if (connectionStateRef.current !== 'live') {
+        addLog('info', `Judul "${formatted}" disiapkan dan akan dikirim otomatis saat On Air.`);
+        showToast('Judul disiapkan untuk siaran');
         return;
       }
       try {
@@ -881,6 +893,7 @@ export default function App() {
     return () => {
       if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
       if (songDelayTimerRef.current !== null) clearTimeout(songDelayTimerRef.current);
+      if (initialSongSyncTimerRef.current !== null) clearTimeout(initialSongSyncTimerRef.current);
       if (reconnectTimerRef.current !== null) clearInterval(reconnectTimerRef.current);
       if (wakeLockRef.current) {
         wakeLockRef.current.release().catch(() => {});
@@ -1073,6 +1086,18 @@ export default function App() {
         if (cfg.recording.autoStartOnConnect && !isRecordingRef.current) {
           void startRecordNow();
         }
+        if (srv.type !== 'whip' && currentRawSongRef.current.trim()) {
+          if (initialSongSyncTimerRef.current !== null) {
+            clearTimeout(initialSongSyncTimerRef.current);
+          }
+          const queuedTitle = currentRawSongRef.current.trim();
+          initialSongSyncTimerRef.current = window.setTimeout(() => {
+            initialSongSyncTimerRef.current = null;
+            if (connectionStateRef.current === 'live') {
+              void sendSongImmediate(queuedTitle);
+            }
+          }, 1500);
+        }
         refreshRelayConfig();
       } catch (err) {
         if (userStoppedRef.current) return;
@@ -1084,7 +1109,7 @@ export default function App() {
     } finally {
       startingBroadcastRef.current = false;
     }
-  }, [addLog, clearReconnect, ensureArmed, getEngine, refreshRelayConfig, relayServerConfig, startRecordNow]);
+  }, [addLog, clearReconnect, ensureArmed, getEngine, refreshRelayConfig, relayServerConfig, sendSongImmediate, startRecordNow]);
 
   startBroadcastRef.current = handleStartBroadcast;
 
@@ -1257,9 +1282,26 @@ export default function App() {
     }
 
     const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        if (connectionStateRef.current === 'live' || isRecordingRef.current) {
+          engineRef.current?.ensureBackgroundKeepalive();
+        }
+        return;
+      }
       if (document.visibilityState === 'visible') {
         if (needLock && !wakeLockRef.current) acquireLock();
         if (armed) void engineRef.current?.resumeIfSuspended();
+        engineRef.current?.ensureBackgroundKeepalive();
+        if (
+          !userStoppedRef.current &&
+          wasLiveRef.current &&
+          configRef.current.stream.autoReconnect &&
+          (connectionStateRef.current === 'reconnecting' || connectionStateRef.current === 'error') &&
+          !startingBroadcastRef.current
+        ) {
+          clearReconnect();
+          void startBroadcastRef.current(true);
+        }
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
@@ -1267,7 +1309,7 @@ export default function App() {
       cancelled = true;
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [armed, config.misc.wakeLockEnabled, connectionState, isRecording]);
+  }, [armed, clearReconnect, config.misc.wakeLockEnabled, connectionState, isRecording]);
 
   // Listener statistics polling
   useEffect(() => {

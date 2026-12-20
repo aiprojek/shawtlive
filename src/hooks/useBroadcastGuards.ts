@@ -16,18 +16,22 @@ export function useBroadcastGuards({
   isRecording,
   title,
   stationName,
+  onKeepaliveResume,
 }: {
   isLive: boolean;
   isBusy: boolean;
   isRecording: boolean;
   title: string;
   stationName: string;
+  onKeepaliveResume?: () => void;
 }): { otherTabOpen: boolean; otherTabLive: boolean } {
   const [otherTabOpen, setOtherTabOpen] = useState(false);
   const [otherTabLive, setOtherTabLive] = useState(false);
   const liveOrBusy = isLive || isBusy;
   const liveOrBusyRef = useRef(liveOrBusy);
   liveOrBusyRef.current = liveOrBusy;
+  const onKeepaliveResumeRef = useRef(onKeepaliveResume);
+  onKeepaliveResumeRef.current = onKeepaliveResume;
   const channelRef = useRef<BroadcastChannel | null>(null);
   const tabIdRef = useRef<string>('');
   if (!tabIdRef.current) {
@@ -48,10 +52,18 @@ export function useBroadcastGuards({
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [liveOrBusy, isRecording]);
 
-  // Lock-screen / notification metadata via MediaSession API
+  // Lock-screen / notification metadata & action handlers via MediaSession API
   useEffect(() => {
     if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
     const ms = navigator.mediaSession;
+    const setHandler = (action: MediaSessionAction, fn: MediaSessionActionHandler | null) => {
+      try {
+        ms.setActionHandler(action, fn);
+      } catch {
+        // ignore unsupported media session action
+      }
+    };
+
     if (!isLive && !isRecording) {
       ms.playbackState = 'none';
       try {
@@ -59,8 +71,12 @@ export function useBroadcastGuards({
       } catch {
         // ignore unsupported browser behavior
       }
+      setHandler('play', null);
+      setHandler('pause', null);
+      setHandler('stop', null);
       return;
     }
+
     ms.playbackState = 'playing';
     if (typeof MediaMetadata !== 'undefined') {
       try {
@@ -77,6 +93,20 @@ export function useBroadcastGuards({
         // ignore
       }
     }
+
+    const keepPlaying = () => {
+      ms.playbackState = 'playing';
+      onKeepaliveResumeRef.current?.();
+    };
+    setHandler('play', keepPlaying);
+    setHandler('pause', keepPlaying);
+    setHandler('stop', null);
+
+    return () => {
+      setHandler('play', null);
+      setHandler('pause', null);
+      setHandler('stop', null);
+    };
   }, [isLive, isRecording, title, stationName]);
 
   // Duplicate-tab detection via BroadcastChannel

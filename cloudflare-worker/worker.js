@@ -603,14 +603,16 @@ function buildShoutcastHeaders(cfg) {
     `icy-name:${clean(info.name) || 'ShawtLive Broadcast'}`,
     `icy-genre:${clean(info.genre) || 'Various'}`,
     `icy-url:${clean(info.url) || 'https://shawtlive.local'}`,
+    `icy-irc:${clean(info.irc) || 'N/A'}`,
+    `icy-icq:${clean(info.icq) || 'N/A'}`,
+    `icy-aim:${clean(info.aim) || 'N/A'}`,
     `icy-pub:${info.isPublic ? '1' : '0'}`,
     `icy-br:${Number(enc.bitrate) || 128}`,
     `icy-sr:${Number(enc.sampleRate) || 44100}`,
+    'icy-reset:1',
+    '',
+    '',
   ];
-  if (info.irc) lines.push(`icy-irc:${clean(info.irc)}`);
-  if (info.icq) lines.push(`icy-icq:${clean(info.icq)}`);
-  if (info.aim) lines.push(`icy-aim:${clean(info.aim)}`);
-  lines.push('icy-reset:1', '', '');
   return lines.join('\r\n');
 }
 

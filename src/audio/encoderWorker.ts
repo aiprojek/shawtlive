@@ -7,6 +7,8 @@ interface InitMsg {
   targetSampleRate: number;
   channels: 1 | 2;
   bitrate: number;
+  batchMs?: number;
+  pingIntervalMs?: number;
 }
 
 interface PcmMsg {
@@ -140,6 +142,19 @@ let channels: 1 | 2 = 2;
 const resamplerL = new ChannelResampler();
 const resamplerR = new ChannelResampler();
 let monoScratch = new Float32Array(0);
+let flushTickTimer: ReturnType<typeof setInterval> | null = null;
+let pingTickTimer: ReturnType<typeof setInterval> | null = null;
+
+function clearWorkerTimers(): void {
+  if (flushTickTimer !== null) {
+    clearInterval(flushTickTimer);
+    flushTickTimer = null;
+  }
+  if (pingTickTimer !== null) {
+    clearInterval(pingTickTimer);
+    pingTickTimer = null;
+  }
+}
 
 function floatToInt16(src: Float32Array): Int16Array {
   const out = new Int16Array(src.length);
@@ -245,6 +260,7 @@ workerScope.onmessage = (event: MessageEvent<WorkerInput>) => {
   if (!msg) return;
 
   if (msg.type === 'init') {
+    clearWorkerTimers();
     format = msg.format;
     inputRate = Number.isFinite(msg.inputSampleRate) && msg.inputSampleRate > 0 ? msg.inputSampleRate : 44100;
     const requestedTarget = Number.isFinite(msg.targetSampleRate) && msg.targetSampleRate > 0 ? msg.targetSampleRate : inputRate;
@@ -263,6 +279,16 @@ workerScope.onmessage = (event: MessageEvent<WorkerInput>) => {
         });
         return;
       }
+    }
+    if (typeof msg.batchMs === 'number' && msg.batchMs > 0) {
+      flushTickTimer = setInterval(() => {
+        workerScope.postMessage({ type: 'flushTick' });
+      }, Math.max(40, Math.min(2000, msg.batchMs)));
+    }
+    if (typeof msg.pingIntervalMs === 'number' && msg.pingIntervalMs > 0) {
+      pingTickTimer = setInterval(() => {
+        workerScope.postMessage({ type: 'pingTick' });
+      }, Math.max(2000, Math.min(30_000, msg.pingIntervalMs)));
     }
     workerScope.postMessage({ type: 'ready' });
     return;
@@ -329,6 +355,7 @@ workerScope.onmessage = (event: MessageEvent<WorkerInput>) => {
   }
 
   if (msg.type === 'flush') {
+    clearWorkerTimers();
     try {
       if (format === 'mp3' && encoder) {
         postChunk(encoder.flush());

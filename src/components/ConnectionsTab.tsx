@@ -508,10 +508,17 @@ export function ConnectionsTab({
                       const nextPort = type === 'radioco' ? 8000 : editingServer.port;
                       if (type === 'radioco') setPortDraft('8000');
                       setFormError(null);
+                      const isShout = type === 'shoutcast1' || type === 'shoutcast2';
+                      const nextUsername = isShout
+                        ? editingServer.username === 'source'
+                          ? ''
+                          : editingServer.username
+                        : editingServer.username || 'source';
                       setEditingServer({
                         ...editingServer,
                         type,
                         port: nextPort,
+                        username: nextUsername,
                         mountpoint: type === 'radioco' ? '/live' : editingServer.mountpoint || '/stream',
                       });
                     }}
