@@ -7,9 +7,9 @@ export const APP_DESCRIPTION =
  * Selaraskan nilai ini dengan field "version" di package.json dan README.md setiap kali merilis versi baru.
  * Mengikuti Semantic Versioning 2.0.0 (lihat bagian Standar Pemversian di README.md).
  */
-export const APP_VERSION = '1.0.2';
+export const APP_VERSION = '1.0.3';
 export const APP_RELEASE_DATE = '20 Desember 2026';
-export const WORKER_COMPAT_VERSION = '1.2';
+export const WORKER_COMPAT_VERSION = '1.3';
 
 export interface ProjectLink {
   label: string;
@@ -70,6 +70,26 @@ export interface ReleaseNote {
 }
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
+  {
+    version: '1.0.3',
+    date: '20 Des 2026',
+    title: 'Perbaikan Diagnostik Aliran Audio Relay & Handshake SHOUTcast',
+    workerUpdated: true,
+    items: [
+      {
+        kind: 'Perbaikan',
+        text: 'Memperbaiki bug yang membuat peringatan gangguan penerusan relay atau antrean penuh terhapus otomatis oleh pembacaan VU meter mikrofon.',
+      },
+      {
+        kind: 'Perbaikan',
+        text: 'Menambahkan verifikasi penerusan audio Worker ke server radio setelah 4 detik mengudara beserta pelaporan jumlah paket yang diteruskan maupun yang terbuang di Log.',
+      },
+      {
+        kind: 'Perbaikan',
+        text: 'Menyempurnakan pembacaan penuh respons OK2/icy-caps pada jabat tangan SHOUTcast di Cloudflare Worker serta mendukung penerimaan buffer biner TypedArray.',
+      },
+    ],
+  },
   {
     version: '1.0.2',
     date: '20 Des 2026',

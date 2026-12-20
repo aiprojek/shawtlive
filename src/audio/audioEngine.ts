@@ -196,6 +196,7 @@ export class ShawtAudioEngine {
   private whip: WhipPublisher | null = null;
   private pingTimer: number | null = null;
   private initialPingTimer: number | null = null;
+  private earlyVerifyPingTimer: number | null = null;
   private batchTimer: number | null = null;
   private bytesWatchdogTimer: number | null = null;
   private whipStatsTimer: number | null = null;
@@ -211,6 +212,7 @@ export class ShawtAudioEngine {
   private broadcastAttemptId = 0;
   private activeStreamEngine: 'client-mp3' | 'server-ffmpeg' = 'client-mp3';
   private masterMuted = false;
+  private currentStreamGainDb = 0;
   private currentAudioMode: AudioSettings['secondaryMode'] = 'none';
   private currentPrimaryMuted = false;
   private currentSecondaryMuted = false;
@@ -220,6 +222,10 @@ export class ShawtAudioEngine {
   private streamSilenceWarned = false;
   private streamBytesWarned = false;
   private streamUpstreamWarned = false;
+  private streamUpstreamConfirmed = false;
+  private lastReportedWorkerDrops = 0;
+  private silenceHealthWarning: string | null = null;
+  private transportHealthWarning: string | null = null;
   private lastHealthWarning: string | null = null;
   private activeIsCloudflareWorker = false;
   private droppedBatchCount = 0;
@@ -924,6 +930,7 @@ export class ShawtAudioEngine {
     this.recordDspGain?.gain.setTargetAtTime(dsp.applyToRecord ? 1 : 0, t, 0.02);
     this.recordDryGain?.gain.setTargetAtTime(dsp.applyToRecord ? 0 : 1, t, 0.02);
 
+    this.currentStreamGainDb = dsp.streamGainDb;
     this.streamOutGain?.gain.setTargetAtTime(dbToLinear(dsp.streamGainDb), t, 0.015);
     this.recordOutGain?.gain.setTargetAtTime(dbToLinear(dsp.recordGainDb), t, 0.015);
 
@@ -1140,15 +1147,15 @@ export class ShawtAudioEngine {
         if (maxPeak >= -55) {
           this.streamSilentSince = 0;
           this.streamSilenceWarned = false;
-          this.emitHealthWarning(null);
-        } else if (maxPeak < -65 && nowMs - this.streamConnectedTs >= 6000) {
+          this.setSilenceHealthWarning(null);
+        } else if (maxPeak < -65 && nowMs - this.streamConnectedTs >= 4000) {
           if (this.streamSilentSince === 0) {
             this.streamSilentSince = nowMs;
-          } else if (nowMs - this.streamSilentSince >= 6000 && !this.streamSilenceWarned) {
+          } else if (nowMs - this.streamSilentSince >= 4000 && !this.streamSilenceWarned) {
             this.streamSilenceWarned = true;
             const diag = this.diagnoseSilentInput();
             this.callbacks.onLog('warn', diag);
-            this.emitHealthWarning(diag);
+            this.setSilenceHealthWarning(diag);
           }
         }
       }
@@ -1206,17 +1213,31 @@ export class ShawtAudioEngine {
     }
   }
 
-  private emitHealthWarning(warning: string | null): void {
-    if (warning === this.lastHealthWarning) return;
-    this.lastHealthWarning = warning;
+  private syncHealthWarning(): void {
+    const combined = this.transportHealthWarning || this.silenceHealthWarning || null;
+    if (combined === this.lastHealthWarning) return;
+    this.lastHealthWarning = combined;
     if (this.isStreaming) {
-      this.callbacks.onStreamState({ status: 'live', healthWarning: warning });
+      this.callbacks.onStreamState({ status: 'live', healthWarning: combined });
     }
+  }
+
+  private setSilenceHealthWarning(warning: string | null): void {
+    this.silenceHealthWarning = warning;
+    this.syncHealthWarning();
+  }
+
+  private setTransportHealthWarning(warning: string | null): void {
+    this.transportHealthWarning = warning;
+    this.syncHealthWarning();
   }
 
   private diagnoseSilentInput(): string {
     if (this.masterMuted) {
-      return 'Bisu Siaran (Mute) sedang aktif — audio ke server dibisukan.';
+      return 'Bisu Siaran (Mute) sedang aktif — rekaman tetap bersuara, tetapi audio ke server dibisukan.';
+    }
+    if (this.currentStreamGainDb <= -36) {
+      return `Gain output siaran sangat rendah (${this.currentStreamGainDb} dB) — naikkan penggeser Volume Siaran.`;
     }
     if (this.pttEnabled && !this.pttPressed) {
       return 'Mode PTT aktif — tahan tombol PTT untuk mengirim suara mikrofon.';
@@ -1605,8 +1626,12 @@ export class ShawtAudioEngine {
           this.streamSilenceWarned = false;
           this.streamBytesWarned = false;
           this.streamUpstreamWarned = false;
+          this.streamUpstreamConfirmed = false;
+          this.lastReportedWorkerDrops = 0;
           this.droppedBatchCount = 0;
           this.lastDropWarnTs = 0;
+          this.silenceHealthWarning = null;
+          this.transportHealthWarning = null;
           this.lastHealthWarning = null;
           this.startBackgroundKeepalive();
           this.startStreamWorker(eff);
@@ -1637,6 +1662,12 @@ export class ShawtAudioEngine {
           };
           this.lastPingSentTs = 0;
           this.initialPingTimer = window.setTimeout(sendPing, 1500);
+          this.earlyVerifyPingTimer = window.setTimeout(() => {
+            if (ws.readyState === WebSocket.OPEN && this.isStreaming && this.ws === ws) {
+              this.lastPingSentTs = Date.now();
+              ws.send(JSON.stringify({ type: 'ping', ts: this.lastPingSentTs }));
+            }
+          }, 4200);
           this.pingTimer = window.setInterval(sendPing, eff.pingIntervalMs);
           if (this.bytesWatchdogTimer !== null) {
             clearTimeout(this.bytesWatchdogTimer);
@@ -1660,7 +1691,7 @@ export class ShawtAudioEngine {
                 this.streamBytesWarned = true;
                 this.callbacks.onLog('warn', warnMsg);
               }
-              this.emitHealthWarning(warnMsg);
+              this.setTransportHealthWarning(warnMsg);
             }
           }, 4000);
           resolve();
@@ -1690,16 +1721,38 @@ export class ShawtAudioEngine {
           const rtt = typeof msg.ts === 'number' ? Math.max(0, Date.now() - msg.ts) : null;
           const hasServerBytes = typeof msg.bytesSent === 'number';
           const serverBytes = hasServerBytes ? (msg.bytesSent as number) : this.bytesSent;
+          const workerDrops = typeof msg.droppedFrames === 'number' ? msg.droppedFrames : 0;
+          if (hasServerBytes && serverBytes > 0) {
+            if (!this.streamUpstreamConfirmed) {
+              this.streamUpstreamConfirmed = true;
+              this.callbacks.onLog(
+                'info',
+                `Relay terkonfirmasi meneruskan data audio ke server radio (${Math.round(serverBytes / 1024)} KB).`,
+              );
+            }
+            if (this.streamUpstreamWarned) {
+              this.streamUpstreamWarned = false;
+              this.setTransportHealthWarning(null);
+            }
+          }
+          if (workerDrops > this.lastReportedWorkerDrops) {
+            this.lastReportedWorkerDrops = workerDrops;
+            const dropWarn = `Server radio tujuan lambat menerima audio (${workerDrops} paket dilewati relay).`;
+            this.callbacks.onLog('warn', dropWarn);
+            this.setTransportHealthWarning(dropWarn);
+          }
+          const upstreamStalled = hasServerBytes && this.bytesSent > 16384 && serverBytes === 0;
+          if (upstreamStalled && !this.streamUpstreamWarned) {
+            this.streamUpstreamWarned = true;
+            const msgWarn =
+              'Data audio belum diteruskan ke server radio oleh relay (relay→server: 0 B). Pastikan kode Worker terbaru sudah di-deploy dan cek port/server tujuan.';
+            this.callbacks.onLog('warn', msgWarn);
+            this.setTransportHealthWarning(msgWarn);
+          }
           const reportedBytes =
-            this.activeStreamEngine === 'server-ffmpeg' && hasServerBytes
+            upstreamStalled || (this.activeStreamEngine === 'server-ffmpeg' && hasServerBytes)
               ? serverBytes
               : Math.max(this.bytesSent, serverBytes);
-          if (hasServerBytes && this.bytesSent > 16384 && serverBytes === 0 && !this.streamUpstreamWarned) {
-            this.streamUpstreamWarned = true;
-            const msgWarn = 'Data audio belum diteruskan ke server radio oleh relay. Cek koneksi server tujuan.';
-            this.callbacks.onLog('warn', msgWarn);
-            this.emitHealthWarning(msgWarn);
-          }
           const active = Number(msg.active ?? 0);
           const max = Number(msg.max ?? 0);
           this.callbacks.onStreamState({
@@ -1792,9 +1845,11 @@ export class ShawtAudioEngine {
           this.bytesSent += merged.byteLength;
           if (this.streamBytesWarned && this.bytesSent > 0) {
             this.streamBytesWarned = false;
-            this.emitHealthWarning(null);
+            if (!this.streamUpstreamWarned) {
+              this.setTransportHealthWarning(null);
+            }
           }
-          if (this.activeStreamEngine !== 'server-ffmpeg') {
+          if (this.activeStreamEngine !== 'server-ffmpeg' && !this.streamUpstreamWarned) {
             const now = Date.now();
             if (now - this.lastBytesEmitTs >= 1500) {
               this.lastBytesEmitTs = now;
@@ -1808,7 +1863,7 @@ export class ShawtAudioEngine {
             this.lastDropWarnTs = now;
             const warnMsg = `Antrean kirim penuh: ${this.droppedBatchCount} paket audio dilewati karena koneksi melambat.`;
             this.callbacks.onLog('warn', warnMsg);
-            this.emitHealthWarning(warnMsg);
+            this.setTransportHealthWarning(warnMsg);
           }
         }
       }
@@ -1925,10 +1980,14 @@ export class ShawtAudioEngine {
   private teardownStreamTransport(): void {
     this.isStreaming = false;
     this.activeIsCloudflareWorker = false;
+    this.silenceHealthWarning = null;
+    this.transportHealthWarning = null;
     this.lastHealthWarning = null;
     this.streamBytesWarned = false;
     this.streamSilenceWarned = false;
     this.streamUpstreamWarned = false;
+    this.streamUpstreamConfirmed = false;
+    this.lastReportedWorkerDrops = 0;
     this.streamSilentSince = 0;
     this.droppedBatchCount = 0;
     this.lastDropWarnTs = 0;
@@ -1962,6 +2021,10 @@ export class ShawtAudioEngine {
     if (this.initialPingTimer !== null) {
       clearTimeout(this.initialPingTimer);
       this.initialPingTimer = null;
+    }
+    if (this.earlyVerifyPingTimer !== null) {
+      clearTimeout(this.earlyVerifyPingTimer);
+      this.earlyVerifyPingTimer = null;
     }
     if (this.pingTimer !== null) {
       clearInterval(this.pingTimer);

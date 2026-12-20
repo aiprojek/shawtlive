@@ -1069,13 +1069,20 @@ async function handleWebSocket(request, env, ctx) {
           ? `${user ? `${user}:${pass}` : pass}${sid > 1 ? `:#${sid}` : ''}\r\n`
           : `${pass}\r\n`;
         await w.write(encoder.encode(line));
+        let postOkDeadline = 0;
         const resp = await readHandshakeUntil(
           r,
           decoder,
           (buf) => {
             if (!buf.includes('\n')) return false;
-            if (/icy-caps:/i.test(buf) && !/icy-caps:[^\n]*\n/i.test(buf)) return false;
-            return true;
+            if (!buf.includes('OK2')) return true;
+            if (/\r\n\r\n|\n\n/.test(buf)) return true;
+            if (/icy-caps:[^\n]*\n/i.test(buf)) {
+              if (!postOkDeadline) postOkDeadline = Date.now() + 250;
+              return Date.now() >= postOkDeadline;
+            }
+            if (!postOkDeadline) postOkDeadline = Date.now() + 300;
+            return Date.now() >= postOkDeadline;
           },
           10000,
           8192,
@@ -1158,7 +1165,7 @@ async function handleWebSocket(request, env, ctx) {
 
       if (msg.type === 'ping') {
         const activeNow = slot ? (slot.mode === 'local' ? activeSessions : currentActive) : 0;
-        sendJson({ type: 'pong', ts: msg.ts, active: activeNow, max: maxConnections, bytesSent });
+        sendJson({ type: 'pong', ts: msg.ts, active: activeNow, max: maxConnections, bytesSent, droppedFrames });
         return;
       }
       if (msg.type === 'disconnect') {
@@ -1344,7 +1351,7 @@ async function handleWebSocket(request, env, ctx) {
       return;
     }
 
-    if (ready && writer && event.data instanceof ArrayBuffer) {
+    if (ready && writer && (event.data instanceof ArrayBuffer || ArrayBuffer.isView(event.data))) {
       const len = event.data.byteLength;
       if (len === 0) return;
       lastActivityAt = Date.now();
@@ -1400,7 +1407,10 @@ async function handleWebSocket(request, env, ctx) {
 
       stallSince = 0;
       pendingBytes += len;
-      const chunk = new Uint8Array(event.data);
+      const chunk =
+        event.data instanceof ArrayBuffer
+          ? new Uint8Array(event.data)
+          : new Uint8Array(event.data.buffer.slice(event.data.byteOffset, event.data.byteOffset + event.data.byteLength));
       writer.write(chunk).then(
         () => {
           pendingBytes = Math.max(0, pendingBytes - len);
