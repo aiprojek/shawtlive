@@ -8,9 +8,11 @@ import {
   Globe,
   Heart,
   Mail,
+  RefreshCw,
   Scale,
   Send,
 } from 'lucide-react';
+import { usePwaStatus } from '../hooks/usePWAInstall';
 import {
   APP_DESCRIPTION,
   APP_LINKS,
@@ -121,12 +123,23 @@ export function AboutTab({
   shareRadioName = true,
   onToggleShareRadioName,
   onNotify,
+  updateBlocked = false,
 }: {
   radioName?: string;
   shareRadioName?: boolean;
   onToggleShareRadioName?: (next: boolean) => void;
   onNotify?: (msg: string) => void;
+  updateBlocked?: boolean;
 }) {
+  const {
+    needRefresh,
+    updateCheckStatus,
+    updateCheckMessage,
+    lastCheckedAt,
+    checkForUpdate,
+    applyUpdate,
+  } = usePwaStatus();
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
   const [openVersion, setOpenVersion] = useState<string | null>(RELEASE_NOTES[0]?.version ?? null);
   const [category, setCategory] = useState<TelemetryCategory>('Saran Fitur');
   const [subject, setSubject] = useState('');
@@ -135,6 +148,7 @@ export function AboutTab({
   const [sending, setSending] = useState(false);
   const [sentOk, setSentOk] = useState(false);
   const [errorReason, setErrorReason] = useState<string | null>(null);
+  const checkingUpdate = updateCheckStatus === 'checking';
 
   const effectiveRadioName = shareRadioName ? radioName : '';
   const supportEmail = APP_LINKS.developer.supportEmail.trim();
@@ -211,6 +225,79 @@ export function AboutTab({
         </div>
 
         <p className="text-xs text-[#B4BAC6] leading-relaxed">{APP_DESCRIPTION}</p>
+
+        <div className="pt-2 border-t border-white/[0.07] space-y-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={checkingUpdate}
+              onClick={() => void checkForUpdate()}
+              className="flex min-h-[40px] items-center gap-2 rounded-xl bg-[#22262E] border border-white/[0.09] px-3.5 text-xs font-semibold text-[#F3F4F6] hover:bg-[#2B303A] disabled:opacity-50 transition-colors whitespace-nowrap"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${checkingUpdate ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>{checkingUpdate ? 'Memeriksa...' : 'Cek Pembaruan'}</span>
+            </button>
+            {needRefresh && (
+              <button
+                type="button"
+                disabled={updateBlocked || applyingUpdate}
+                onClick={() => {
+                  if (updateBlocked || applyingUpdate) return;
+                  setApplyingUpdate(true);
+                  void applyUpdate();
+                }}
+                className="flex min-h-[40px] items-center gap-2 rounded-xl bg-[#E5483F] px-3.5 text-xs font-semibold text-white hover:bg-[#d13b33] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${applyingUpdate ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>
+                  {updateBlocked
+                    ? 'Pembaruan Tertunda'
+                    : applyingUpdate
+                      ? 'Memuat Ulang...'
+                      : 'Perbarui Sekarang'}
+                </span>
+              </button>
+            )}
+          </div>
+          {(updateCheckMessage || lastCheckedAt) && (
+            <p
+              role="status"
+              aria-live="polite"
+              className={`text-[11px] leading-relaxed ${
+                updateCheckStatus === 'update-ready'
+                  ? 'text-[#FCA5A5]'
+                  : updateCheckStatus === 'up-to-date'
+                    ? 'text-[#4ADE80]'
+                    : updateCheckStatus === 'offline' || updateCheckStatus === 'error'
+                      ? 'text-[#FCD34D]'
+                      : 'text-[#9CA3AF]'
+              }`}
+            >
+              {updateCheckMessage}
+              {lastCheckedAt && updateCheckStatus !== 'checking' && (
+                <span className="text-[#6F7682]">
+                  {' '}
+                  · Dicek{' '}
+                  {new Date(lastCheckedAt).toLocaleTimeString('id-ID', {
+                    hour: '2-digit',
+                    minute: '2-digit',
+                  })}
+                </span>
+              )}
+            </p>
+          )}
+          {needRefresh && updateBlocked && (
+            <p className="text-[11px] text-[#FCD34D] leading-relaxed">
+              Pembaruan siap dipasang, namun ditunda sementara agar siaran atau rekaman tidak terputus.
+            </p>
+          )}
+        </div>
       </div>
 
       {/* Catatan Rilis (Dropdown) */}

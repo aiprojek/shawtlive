@@ -14,7 +14,12 @@ import { createRoot } from 'react-dom/client';
 import { registerSW } from 'virtual:pwa-register';
 import App from './App.tsx';
 import { PanelErrorBoundary } from './components/PanelErrorBoundary.tsx';
-import { setPwaNeedRefresh, setPwaOfflineReady } from './hooks/usePWAInstall.ts';
+import {
+  setPwaNeedRefresh,
+  setPwaOfflineReady,
+  setPwaRegistration,
+  triggerSilentPwaUpdateCheck,
+} from './hooks/usePWAInstall.ts';
 
 const LandingPage = lazy(() => import('./components/LandingPage.tsx'));
 
@@ -70,6 +75,19 @@ if ('serviceWorker' in navigator) {
   } else {
     const updateSW = registerSW({
       immediate: true,
+      onRegisteredSW(_swUrl, registration) {
+        setPwaRegistration(registration, updateSW);
+        if (registration) {
+          setInterval(() => {
+            void triggerSilentPwaUpdateCheck();
+          }, 30 * 60 * 1000);
+          document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') {
+              void triggerSilentPwaUpdateCheck();
+            }
+          });
+        }
+      },
       onOfflineReady() {
         setPwaOfflineReady(true);
         window.dispatchEvent(new CustomEvent('shawtlive:offline-ready'));

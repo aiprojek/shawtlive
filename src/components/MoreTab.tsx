@@ -720,6 +720,7 @@ export function MoreTab({
           shareRadioName={misc.shareRadioNameInTelemetry}
           onToggleShareRadioName={(v) => onChangeMisc({ shareRadioNameInTelemetry: v })}
           onNotify={onNotify}
+          updateBlocked={updateBlocked}
         />
       )}
     </div>

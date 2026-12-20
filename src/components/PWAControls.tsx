@@ -10,10 +10,20 @@ export function PWAInstallButton({
   updateBlocked?: boolean;
 }) {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
-  const { offlineReady, needRefresh, applyUpdate } = usePwaStatus();
+  const {
+    offlineReady,
+    needRefresh,
+    updateCheckStatus,
+    updateCheckMessage,
+    lastCheckedAt,
+    checkForUpdate,
+    applyUpdate,
+  } = usePwaStatus();
   const isOnline = useOnlineStatus();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+  const [applyingUpdate, setApplyingUpdate] = useState(false);
   const iosDialogRef = useRef<HTMLDivElement | null>(null);
+  const checking = updateCheckStatus === 'checking';
 
   useEffect(() => {
     if (!showIOSGuide) return;
@@ -213,20 +223,65 @@ export function PWAInstallButton({
               <span>Cara Pasang di iPhone / iPad</span>
             </button>
           )}
+          <button
+            type="button"
+            disabled={checking}
+            onClick={() => void checkForUpdate()}
+            className="flex min-h-[44px] items-center gap-2 rounded-xl bg-[#22262E] border border-white/[0.09] px-4 text-xs font-semibold text-[#F3F4F6] hover:bg-[#2B303A] disabled:opacity-50 transition-colors whitespace-nowrap"
+          >
+            <RefreshCw className={`h-4 w-4 ${checking ? 'animate-spin' : ''}`} aria-hidden="true" />
+            <span>{checking ? 'Memeriksa...' : 'Cek Pembaruan'}</span>
+          </button>
           {needRefresh && (
             <button
               type="button"
-              disabled={updateBlocked}
+              disabled={updateBlocked || applyingUpdate}
               onClick={() => {
-                if (!updateBlocked) void applyUpdate();
+                if (updateBlocked || applyingUpdate) return;
+                setApplyingUpdate(true);
+                void applyUpdate();
               }}
-              className="flex min-h-[44px] items-center gap-2 rounded-xl bg-[#22262E] border border-[#E5483F]/50 px-4 text-xs font-semibold text-[#F9FAFB] hover:bg-[#2B303A] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+              className="flex min-h-[44px] items-center gap-2 rounded-xl bg-[#E5483F] px-4 text-xs font-semibold text-white hover:bg-[#d13b33] disabled:opacity-45 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
             >
-              <RefreshCw className="h-4 w-4" aria-hidden="true" />
-              <span>{updateBlocked ? 'Pembaruan Tertunda' : 'Terapkan Pembaruan'}</span>
+              <RefreshCw className={`h-4 w-4 ${applyingUpdate ? 'animate-spin' : ''}`} aria-hidden="true" />
+              <span>
+                {updateBlocked
+                  ? 'Pembaruan Tertunda'
+                  : applyingUpdate
+                    ? 'Memuat Ulang...'
+                    : 'Perbarui Sekarang'}
+              </span>
             </button>
           )}
         </div>
+
+        {(updateCheckMessage || lastCheckedAt) && (
+          <p
+            role="status"
+            aria-live="polite"
+            className={`text-[11px] leading-relaxed ${
+              updateCheckStatus === 'update-ready'
+                ? 'text-[#FCA5A5]'
+                : updateCheckStatus === 'up-to-date'
+                  ? 'text-[#4ADE80]'
+                  : updateCheckStatus === 'offline' || updateCheckStatus === 'error'
+                    ? 'text-[#FCD34D]'
+                    : 'text-[#9CA3AF]'
+            }`}
+          >
+            {updateCheckMessage}
+            {lastCheckedAt && updateCheckStatus !== 'checking' && (
+              <span className="text-[#6F7682]">
+                {' '}
+                · Dicek{' '}
+                {new Date(lastCheckedAt).toLocaleTimeString('id-ID', {
+                  hour: '2-digit',
+                  minute: '2-digit',
+                })}
+              </span>
+            )}
+          </p>
+        )}
 
         {needRefresh && updateBlocked && (
           <p className="text-[11px] text-[#FCD34D] leading-relaxed">
@@ -263,9 +318,15 @@ export function OfflineIndicator() {
 }
 
 export function PWAUpdateBanner({ blocked }: { blocked: boolean }) {
-  const { needRefresh, applyUpdate } = usePwaStatus();
+  const { needRefresh, updateNoticeNonce, applyUpdate } = usePwaStatus();
   const [dismissed, setDismissed] = useState(false);
   const [applying, setApplying] = useState(false);
+
+  useEffect(() => {
+    if (updateNoticeNonce > 0) {
+      setDismissed(false);
+    }
+  }, [updateNoticeNonce]);
 
   if (!needRefresh || dismissed) return null;
 
