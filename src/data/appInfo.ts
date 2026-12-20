@@ -7,9 +7,9 @@ export const APP_DESCRIPTION =
  * Selaraskan nilai ini dengan field "version" di package.json dan README.md setiap kali merilis versi baru.
  * Mengikuti Semantic Versioning 2.0.0 (lihat bagian Standar Pemversian di README.md).
  */
-export const APP_VERSION = '1.0.0';
-export const APP_RELEASE_DATE = '17 Desember 2026';
-export const WORKER_COMPAT_VERSION = '1.0';
+export const APP_VERSION = '1.0.1';
+export const APP_RELEASE_DATE = '20 Desember 2026';
+export const WORKER_COMPAT_VERSION = '1.1';
 
 export interface ProjectLink {
   label: string;
@@ -70,6 +70,30 @@ export interface ReleaseNote {
 }
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
+  {
+    version: '1.0.1',
+    date: '20 Des 2026',
+    title: 'Perbaikan Metadata Worker, Diagnostik Audio, & Keamanan SHOUTcast',
+    workerUpdated: true,
+    items: [
+      {
+        kind: 'Perbaikan',
+        text: 'Pengiriman judul lagu (metadata) saat siaran melalui Cloudflare Worker Jalur 1 & Jalur 2 kini dikirim langsung lewat sesi WebSocket menggunakan soket TCP ke server Icecast, SHOUTcast v1/v2, dan Radio.co, lengkap dengan verifikasi respons dan coba ulang otomatis setelah terhubung.',
+      },
+      {
+        kind: 'Perbaikan',
+        text: 'Handshake SHOUTcast v2 otomatis mengabaikan username default "source" pada baris password serta menyempurnakan pembacaan respons OK2/icy-caps tanpa memutus kompatibilitas SHOUTcast v1.',
+      },
+      {
+        kind: 'Perbaikan',
+        text: 'Menambahkan diagnostik audio yang lebih cepat saat 0 B terkirim, deteksi keheningan mikrofon, serta peringatan antrean paket penuh (flushBatch drop).',
+      },
+      {
+        kind: 'Keamanan',
+        text: 'Endpoint /health Worker dan uji jalur di aplikasi kini menampilkan pengingat bila RELAY_TOKEN belum dipasang, serta menyelaraskan batas waktu idle WebSocket Worker menjadi 15 detik sesuai panduan.',
+      },
+    ],
+  },
   {
     version: '1.0.0',
     date: '17 Des 2026',

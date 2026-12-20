@@ -655,7 +655,7 @@ async function sendHttpMetadataOverSocket({ hostname, hostHeader, port, tls, pat
 
   try {
     const reqLines = [
-      `GET ${pathAndQuery} HTTP/1.1`,
+      `GET ${pathAndQuery} HTTP/1.0`,
       `Host: ${hostHeader}`,
       'Connection: close',
     ];
@@ -694,58 +694,51 @@ async function sendHttpMetadataOverSocket({ hostname, hostHeader, port, tls, pat
   }
 }
 
-async function handleMetadata(request, env, headers) {
-  const jsonHeaders = { ...headers, 'Content-Type': 'application/json' };
-  const authHeader = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
-  if (!(await verifyTokenOrTicket(authHeader, env.RELAY_TOKEN))) {
-    return new Response(JSON.stringify({ ok: false, error: 'Token worker tidak valid.' }), { status: 401, headers: jsonHeaders });
+async function sendMetadataToUpstream(params, { preferSocket = false } = {}) {
+  const protocol = params?.protocol;
+  if (!['icecast', 'radioco', 'shoutcast1', 'shoutcast2'].includes(protocol)) {
+    return { ok: false, status: 400, error: 'Protokol server tidak didukung.' };
   }
-  const parsed = await readJsonLimited(request, MAX_METADATA_BODY_BYTES);
-  if (!parsed.ok) {
-    return new Response(JSON.stringify({ ok: false, error: parsed.error }), { status: parsed.status, headers: jsonHeaders });
+  if (isBlockedTarget(params.host)) {
+    return { ok: false, status: 400, error: 'Host tidak diizinkan.' };
   }
-  const body = parsed.data;
-  if (!body || typeof body !== 'object' || Array.isArray(body)) {
-    return new Response(JSON.stringify({ ok: false, error: 'Permintaan tidak valid.' }), { status: 400, headers: jsonHeaders });
-  }
-  if (!['icecast', 'radioco', 'shoutcast1', 'shoutcast2'].includes(body.protocol)) {
-    return new Response(JSON.stringify({ ok: false, error: 'Protokol server tidak didukung.' }), { status: 400, headers: jsonHeaders });
-  }
-  if (isBlockedTarget(body.host)) {
-    return new Response(JSON.stringify({ ok: false, error: 'Host tidak diizinkan.' }), { status: 400, headers: jsonHeaders });
-  }
-  const port = Number(body.port);
+  const port = Number(params.port);
   if (!isValidPublicPort(port)) {
-    return new Response(JSON.stringify({ ok: false, error: 'Port tidak valid atau diblokir.' }), { status: 400, headers: jsonHeaders });
+    return { ok: false, status: 400, error: 'Port tidak valid atau diblokir.' };
   }
 
-  const tls = Boolean(body.tls);
+  const song = cleanUpstreamText(params.song, 300);
+  if (!song) {
+    return { ok: false, status: 400, error: 'Judul lagu kosong.' };
+  }
+
+  const tls = Boolean(params.tls);
   const scheme = tls ? 'https' : 'http';
-  const rawHostname = String(body.host || '').trim().replace(/^\[|\]$/g, '');
-  const safeHost = formatHostForUrl(body.host);
+  const rawHostname = String(params.host || '').trim().replace(/^\[|\]$/g, '');
+  const safeHost = formatHostForUrl(params.host);
   const hostHeader = port === (tls ? 443 : 80) ? safeHost : `${safeHost}:${port}`;
-  const song = clean(body.song, 300);
   const ua = 'Mozilla/5.0 (ShawtLive; BUTT-compatible)';
   const candidates = [];
 
-  if (body.protocol === 'icecast' || body.protocol === 'radioco') {
-    const rawMount = clean(body.mountpoint || '/stream').replace(/\s+/g, '');
+  if (protocol === 'icecast' || protocol === 'radioco') {
+    const rawMount = clean(params.mountpoint || '/stream').replace(/\s+/g, '');
     const mount = rawMount.startsWith('/') ? rawMount : `/${rawMount}`;
-    const user = clean(body.username || 'source', 128) || 'source';
-    const pass = cleanSecret(body.password, 256);
+    const user = clean(params.username || 'source', 128) || 'source';
+    const pass = cleanSecret(params.password, 256);
     const path = `/admin/metadata?mode=updinfo&mount=${encodeURIComponent(mount)}&song=${encodeURIComponent(song)}`;
     candidates.push({
       path,
       headers: { Authorization: `Basic ${toBase64(`${user}:${pass}`)}`, 'User-Agent': ua },
     });
   } else {
-    const pass = cleanSecret(body.password, 256);
-    const user = clean(body.username || '', 128);
-    const rawSid = Number(body.shoutcastSid ?? 1);
+    const pass = cleanSecret(params.password, 256);
+    const rawUser = clean(params.username || '', 128);
+    const user = rawUser && rawUser.toLowerCase() !== 'source' ? rawUser : '';
+    const rawSid = Number(params.shoutcastSid ?? 1);
     const sid = Number.isInteger(rawSid) && rawSid >= 1 ? rawSid : 1;
     const encSong = encodeURIComponent(song);
     const encPass = encodeURIComponent(pass);
-    if (body.protocol === 'shoutcast2' && user) {
+    if (protocol === 'shoutcast2' && user) {
       const combined = `${user}:${pass}`;
       candidates.push({
         path: `/admin.cgi?pass=${encodeURIComponent(combined)}&sid=${sid}&mode=updinfo&song=${encSong}`,
@@ -764,7 +757,7 @@ async function handleMetadata(request, env, headers) {
       path: `/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
       headers: { Authorization: `Basic ${toBase64(`admin:${pass}`)}`, 'User-Agent': ua },
     });
-    if (body.protocol === 'shoutcast1' || sid === 1) {
+    if (protocol === 'shoutcast1' || sid === 1) {
       candidates.push({
         path: `/admin.cgi?mode=updinfo&pass=${encPass}&song=${encSong}`,
         headers: { 'User-Agent': ua },
@@ -774,7 +767,7 @@ async function handleMetadata(request, env, headers) {
 
   let lastStatus = 502;
   let lastError = 'Gagal mengirim metadata ke server radio tujuan.';
-  let socketFallback = false;
+  let socketFallback = preferSocket;
 
   for (const cand of candidates) {
     let status = 0;
@@ -815,20 +808,42 @@ async function handleMetadata(request, env, headers) {
     }
 
     if (gotResponse) {
-      const check = inspectWorkerMetadataResponse(body.protocol, status, text);
+      const check = inspectWorkerMetadataResponse(protocol, status, text);
       if (check.ok) {
-        return new Response(JSON.stringify({ ok: true, status }), {
-          status: 200,
-          headers: jsonHeaders,
-        });
+        return { ok: true, status };
       }
       lastStatus = status;
       lastError = check.reason || `Server menolak pembaruan lagu (HTTP ${status}).`;
     }
   }
 
-  return new Response(JSON.stringify({ ok: false, status: lastStatus, error: lastError }), {
-    status: 502,
+  return { ok: false, status: lastStatus, error: lastError };
+}
+
+async function handleMetadata(request, env, headers) {
+  const jsonHeaders = { ...headers, 'Content-Type': 'application/json' };
+  const authHeader = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
+  if (!(await verifyTokenOrTicket(authHeader, env.RELAY_TOKEN))) {
+    return new Response(JSON.stringify({ ok: false, error: 'Token worker tidak valid.' }), { status: 401, headers: jsonHeaders });
+  }
+  const parsed = await readJsonLimited(request, MAX_METADATA_BODY_BYTES);
+  if (!parsed.ok) {
+    return new Response(JSON.stringify({ ok: false, error: parsed.error }), { status: parsed.status, headers: jsonHeaders });
+  }
+  const body = parsed.data;
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return new Response(JSON.stringify({ ok: false, error: 'Permintaan tidak valid.' }), { status: 400, headers: jsonHeaders });
+  }
+  const result = await sendMetadataToUpstream(body, { preferSocket: false });
+  if (result.ok) {
+    return new Response(JSON.stringify({ ok: true, status: result.status }), {
+      status: 200,
+      headers: jsonHeaders,
+    });
+  }
+  const httpStatus = result.status === 400 ? 400 : 502;
+  return new Response(JSON.stringify({ ok: false, status: result.status, error: result.error }), {
+    status: httpStatus,
     headers: jsonHeaders,
   });
 }
@@ -950,6 +965,7 @@ async function handleWebSocket(request, env, ctx) {
   let tcpSocket = null;
   let writer = null;
   let ready = false;
+  let activeConnectCfg = null;
   let bytesSent = 0;
   let pendingBytes = 0;
   let droppedFrames = 0;
@@ -957,6 +973,8 @@ async function handleWebSocket(request, env, ctx) {
   let lastActivityAt = Date.now();
   let textWindowStart = Date.now();
   let textWindowCount = 0;
+  let metaWindowStart = Date.now();
+  let metaWindowCount = 0;
   let rateWindowStart = Date.now();
   let rateWindowBytes = 0;
   let rateWindowFrames = 0;
@@ -991,6 +1009,7 @@ async function handleWebSocket(request, env, ctx) {
     }
     connecting = false;
     ready = false;
+    activeConnectCfg = null;
     try { writer?.releaseLock(); } catch {}
     try { tcpSocket?.close(); } catch {}
     writer = null;
@@ -1003,7 +1022,7 @@ async function handleWebSocket(request, env, ctx) {
       sendJson({ type: 'error', code: 'TIMEOUT', message: 'Tidak ada perintah koneksi yang diterima.' });
       cleanup(1008, 'Idle timeout');
     }
-  }, 10000);
+  }, 15000);
 
   heartbeatTimer = setInterval(() => {
     if (released) return;
@@ -1041,13 +1060,24 @@ async function handleWebSocket(request, env, ctx) {
     try {
       if (isShoutcast) {
         const pass = cleanSecret(cfg.password, 256);
-        const user = clean(cfg.username, 128);
+        const rawUser = clean(cfg.username, 128);
+        const user = rawUser && rawUser.toLowerCase() !== 'source' ? rawUser : '';
         const sid = Number.isInteger(cfg.shoutcastSid) && cfg.shoutcastSid > 1 ? cfg.shoutcastSid : 1;
         const line = cfg.protocol === 'shoutcast2'
           ? `${user ? `${user}:${pass}` : pass}${sid > 1 ? `:#${sid}` : ''}\r\n`
           : `${pass}\r\n`;
         await w.write(encoder.encode(line));
-        const resp = await readHandshakeUntil(r, decoder, (buf) => buf.includes('\n'), 10000, 8192);
+        const resp = await readHandshakeUntil(
+          r,
+          decoder,
+          (buf) => {
+            if (!buf.includes('\n')) return false;
+            if (/icy-caps:/i.test(buf) && !/icy-caps:[^\n]*\n/i.test(buf)) return false;
+            return true;
+          },
+          10000,
+          8192,
+        );
         if (!resp.includes('OK2')) {
           throw publicError(`SHOUTcast menolak password: ${cleanUpstreamText(resp) || 'tanpa respons'}`);
         }
@@ -1131,6 +1161,60 @@ async function handleWebSocket(request, env, ctx) {
       }
       if (msg.type === 'disconnect') {
         cleanup(1000, 'Client disconnect');
+        return;
+      }
+      if (msg.type === 'metadata') {
+        const reqId = typeof msg.id === 'string' ? msg.id.slice(0, 64) : undefined;
+        if (!ready || !activeConnectCfg) {
+          sendJson({ type: 'metadata_result', id: reqId, ok: false, error: 'Sesi siaran belum terhubung.' });
+          return;
+        }
+        if (now - metaWindowStart >= 60_000) {
+          metaWindowStart = now;
+          metaWindowCount = 0;
+        }
+        metaWindowCount += 1;
+        if (metaWindowCount > 20) {
+          sendJson({
+            type: 'metadata_result',
+            id: reqId,
+            ok: false,
+            status: 429,
+            error: 'Terlalu banyak pembaruan judul lagu. Tunggu sebentar.',
+          });
+          return;
+        }
+        const song = cleanUpstreamText(msg.song, 300);
+        if (!song) {
+          sendJson({ type: 'metadata_result', id: reqId, ok: false, status: 400, error: 'Judul lagu kosong.' });
+          return;
+        }
+        const cfgSnapshot = activeConnectCfg;
+        const metaTask = sendMetadataToUpstream({ ...cfgSnapshot, song }, { preferSocket: true })
+          .then((res) => {
+            if (!released) {
+              sendJson({
+                type: 'metadata_result',
+                id: reqId,
+                ok: Boolean(res.ok),
+                status: res.status,
+                error: res.error,
+              });
+            }
+          })
+          .catch(() => {
+            if (!released) {
+              sendJson({
+                type: 'metadata_result',
+                id: reqId,
+                ok: false,
+                status: 502,
+                error: 'Gagal mengirim metadata ke server radio tujuan.',
+              });
+            }
+          });
+        if (ctx?.waitUntil) ctx.waitUntil(metaTask);
+        else void metaTask;
         return;
       }
       if (msg.type === 'connect' && !connecting && !tcpSocket && !released) {
@@ -1220,6 +1304,16 @@ async function handleWebSocket(request, env, ctx) {
           }
           tcpSocket = opened.socket;
           writer = opened.writer;
+          activeConnectCfg = {
+            protocol: msg.protocol,
+            host: String(msg.host || ''),
+            port: Number(msg.port),
+            tls: Boolean(msg.tls),
+            mountpoint: typeof msg.mountpoint === 'string' ? msg.mountpoint : '/stream',
+            username: typeof msg.username === 'string' ? msg.username : '',
+            password: typeof msg.password === 'string' ? msg.password : '',
+            shoutcastSid: Number(msg.shoutcastSid ?? 1),
+          };
           connecting = false;
           ready = true;
           lastActivityAt = Date.now();
@@ -1339,6 +1433,7 @@ export default {
     if (url.pathname === '/health' || url.pathname === '/') {
       const policy = getPolicy(env);
       const slotStats = await getActiveSlotCount(env);
+      const requiresAuth = Boolean(env.RELAY_TOKEN);
       return new Response(
         JSON.stringify({
           ok: true,
@@ -1347,7 +1442,13 @@ export default {
           active: slotStats.active,
           max: policy.maxConnections,
           slotScope: slotStats.scope,
-          requiresAuth: Boolean(env.RELAY_TOKEN),
+          requiresAuth,
+          ...(requiresAuth
+            ? {}
+            : {
+                warning:
+                  'RELAY_TOKEN belum diatur. Disarankan menambahkan secret RELAY_TOKEN agar Worker tidak terbuka untuk umum.',
+              }),
           policy,
         }),
         { headers: { ...headers, 'Content-Type': 'application/json' } },

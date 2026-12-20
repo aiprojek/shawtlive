@@ -25,13 +25,19 @@ async function probeWorkerUrl(rawUrl) {
       parsed = {};
     }
     if (result.status >= 200 && result.status < 300 && parsed?.ok) {
+      const requiresAuth = Boolean(parsed.requiresAuth);
+      const warning =
+        typeof parsed.warning === 'string' && parsed.warning.trim()
+          ? cleanHeaderValue(parsed.warning, 200)
+          : undefined;
       return {
         ok: true,
         mode: 'worker',
         label: cleanHeaderValue(parsed.label, 80) || 'Cloudflare Worker',
         active: Number(parsed.active ?? 0),
         max: Number(parsed.max ?? 20),
-        requiresAuth: Boolean(parsed.requiresAuth),
+        requiresAuth,
+        ...(warning ? { warning } : {}),
         latencyMs,
         policy: parsed.policy && typeof parsed.policy === 'object' ? parsed.policy : undefined,
       };
@@ -99,6 +105,7 @@ export async function onRequestPost({ request, env }) {
         active: healthy.reduce((sum, w) => sum + (w.active ?? 0), 0),
         max: healthy.reduce((sum, w) => sum + (w.max ?? 0), 0),
         requiresAuth: first.requiresAuth,
+        ...(first.warning ? { warning: first.warning } : {}),
         latencyMs: first.latencyMs,
         policy: first.policy,
         workers,

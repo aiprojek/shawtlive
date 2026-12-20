@@ -115,7 +115,8 @@ export function buildIcecastHandshake(payload: ConnectPayload, method: 'PUT' | '
 
 export function buildShoutcastPasswordLine(payload: ConnectPayload): string {
   const pass = cleanSecretValue(payload.password, 256);
-  const user = cleanHeaderValue(payload.username, 128);
+  const rawUser = cleanHeaderValue(payload.username, 128);
+  const user = rawUser && rawUser.toLowerCase() !== 'source' ? rawUser : '';
   const rawSid = payload.shoutcastSid ?? 1;
   const sid: number = Number.isInteger(rawSid) && rawSid > 1 ? rawSid : 1;
   if (payload.protocol === 'shoutcast2') {
@@ -361,12 +362,13 @@ export function buildMetadataCandidates(params: {
 
   const rawSid = params.shoutcastSid ?? 1;
   const sid = Number.isInteger(rawSid) && rawSid >= 1 ? rawSid : 1;
+  const scUser = user && user.toLowerCase() !== 'source' ? user : '';
   const encodedSong = encodeURIComponent(song);
   const encodedPass = encodeURIComponent(pass);
   const candidates: MetadataCandidate[] = [];
 
-  if (params.protocol === 'shoutcast2' && user) {
-    const combinedPass = `${user}:${pass}`;
+  if (params.protocol === 'shoutcast2' && scUser) {
+    const combinedPass = `${scUser}:${pass}`;
     candidates.push({
       label: 'sc2-userpass-query',
       url: `${scheme}://${formattedHost}:${params.port}/admin.cgi?pass=${encodeURIComponent(combinedPass)}&sid=${sid}&mode=updinfo&song=${encodedSong}`,

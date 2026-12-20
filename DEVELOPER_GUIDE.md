@@ -53,7 +53,7 @@ Pastikan Anda selalu memakai versi terbaru `cloudflare-worker/worker.js` agar pe
 - **Pemeriksaan asal permintaan (`Origin`):**
   - Di **server ShawtLive**, `POST /api/*`, `POST /api/relay/dev-ticket`, dan upgrade WebSocket `/ws/relay` menolak permintaan dari `Origin` luar dengan HTTP `403`. Di mode produksi (`NODE_ENV=production`), header `Origin` atau `Sec-Fetch-Site: same-origin` diwajibkan untuk penerbitan tiket dan `/ws/relay`.
   - Di **Cloudflare Worker**, jika `ALLOWED_ORIGINS` diisi, endpoint `/ws` dan `/metadata` menolak permintaan dari `Origin` lain (atau tanpa `Origin`) dengan HTTP `403`.
-- **Pembatasan sumber daya:** Batas koneksi per IP, batas pesan kontrol teks (`32 KB` / `30` pesan per `5 dtk`), pembatas laju tiket (`20/menit` per IP), peta rate-limit terbatas (`10.000` entri), timeout baca handshake (`10 dtk`), timeout metadata (`6 dtk`), batas sertifikat CA kustom (`32 KB`), serta penghentian paksa FFmpeg (`SIGKILL` setelah `2 dtk`).
+- **Pembatasan sumber daya:** Batas koneksi per IP, batas pesan kontrol teks (`32 KB` / `30` pesan per `5 dtk`), batas pembaruan judul lagu via WebSocket (`20` pesan/menit per sesi, maks. `300` karakter), pembatas laju tiket (`20/menit` per IP), peta rate-limit terbatas (`10.000` entri), timeout baca handshake (`10 dtk`), timeout metadata (`6 dtk`), batas sertifikat CA kustom (`32 KB`), serta penghentian paksa FFmpeg (`SIGKILL` setelah `2 dtk`). Jika `RELAY_TOKEN` kosong, `/health` tetap berjalan untuk kompatibilitas Jalur 2 tetapi menyertakan peringatan `requiresAuth: false`.
 
 ---
 

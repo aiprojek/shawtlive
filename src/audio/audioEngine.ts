@@ -221,6 +221,14 @@ export class ShawtAudioEngine {
   private streamBytesWarned = false;
   private streamUpstreamWarned = false;
   private lastHealthWarning: string | null = null;
+  private activeIsCloudflareWorker = false;
+  private droppedBatchCount = 0;
+  private lastDropWarnTs = 0;
+  private metadataSeq = 0;
+  private pendingMetadataResolvers = new Map<
+    string,
+    { timer: number; resolve: (res: { ok: boolean; status?: number; error?: string }) => void }
+  >();
 
   // Talkover / Auto-Ducking / PTT / Soundboard
   private duckingEnabled = false;
@@ -1590,12 +1598,15 @@ export class ShawtAudioEngine {
           clearTimeout(connectTimeout);
           settled = true;
           this.activeStreamEngine = eff.engine;
+          this.activeIsCloudflareWorker = isCloudflareWorker;
           this.configuredBufferSize = audio.bufferSize;
           this.streamConnectedTs = Date.now();
           this.streamSilentSince = 0;
           this.streamSilenceWarned = false;
           this.streamBytesWarned = false;
           this.streamUpstreamWarned = false;
+          this.droppedBatchCount = 0;
+          this.lastDropWarnTs = 0;
           this.lastHealthWarning = null;
           this.startBackgroundKeepalive();
           this.startStreamWorker(eff);
@@ -1643,8 +1654,8 @@ export class ShawtAudioEngine {
               });
               const warnMsg =
                 this.ctx?.state === 'suspended'
-                  ? 'Audio browser tertahan oleh sistem (0 B terkirim). Ketuk layar atau aktifkan ulang Audio Aktif.'
-                  : 'Belum ada data audio (0 B) terkirim ke server. Pastikan Audio Aktif dan halaman tidak tertahan browser.';
+                  ? 'Tidak ada data audio terkirim (0 B, audio tertahan sistem). Periksa izin mikrofon atau ketuk Audio Aktif.'
+                  : 'Tidak ada data audio terkirim (0 B). Periksa izin mikrofon atau sumber audio.';
               if (!this.streamBytesWarned) {
                 this.streamBytesWarned = true;
                 this.callbacks.onLog('warn', warnMsg);
@@ -1653,6 +1664,27 @@ export class ShawtAudioEngine {
             }
           }, 4000);
           resolve();
+          return;
+        }
+
+        if (msg.type === 'metadata_result') {
+          const reqId = typeof msg.id === 'string' ? msg.id : '';
+          let entryKey = reqId && this.pendingMetadataResolvers.has(reqId) ? reqId : '';
+          if (!entryKey && this.pendingMetadataResolvers.size > 0) {
+            entryKey = this.pendingMetadataResolvers.keys().next().value ?? '';
+          }
+          if (entryKey) {
+            const pending = this.pendingMetadataResolvers.get(entryKey);
+            this.pendingMetadataResolvers.delete(entryKey);
+            if (pending) {
+              clearTimeout(pending.timer);
+              pending.resolve({
+                ok: Boolean(msg.ok),
+                status: typeof msg.status === 'number' ? msg.status : undefined,
+                error: typeof msg.error === 'string' ? msg.error : undefined,
+              });
+            }
+          }
           return;
         }
 
@@ -1772,6 +1804,15 @@ export class ShawtAudioEngine {
               this.callbacks.onStreamState({ status: 'live', bytesSent: this.bytesSent });
             }
           }
+        } else {
+          this.droppedBatchCount += 1;
+          const now = Date.now();
+          if (this.droppedBatchCount === 1 || now - this.lastDropWarnTs >= 10_000) {
+            this.lastDropWarnTs = now;
+            const warnMsg = `Antrean kirim penuh: ${this.droppedBatchCount} paket audio dilewati karena koneksi melambat.`;
+            this.callbacks.onLog('warn', warnMsg);
+            this.emitHealthWarning(warnMsg);
+          }
         }
       }
     };
@@ -1849,16 +1890,65 @@ export class ShawtAudioEngine {
     });
   }
 
+  canSendMetadataOverWs(): boolean {
+    return Boolean(
+      this.isStreaming &&
+        this.activeIsCloudflareWorker &&
+        this.ws &&
+        this.ws.readyState === WebSocket.OPEN,
+    );
+  }
+
+  sendMetadata(song: string): Promise<{ ok: boolean; unsupported?: boolean; status?: number; error?: string }> {
+    const cleanSong = song.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 300);
+    if (!cleanSong) {
+      return Promise.resolve({ ok: false, error: 'Judul lagu kosong.' });
+    }
+    const ws = this.ws;
+    if (!this.isStreaming || !this.activeIsCloudflareWorker || !ws || ws.readyState !== WebSocket.OPEN) {
+      return Promise.resolve({ ok: false, unsupported: true });
+    }
+    const id = `m${++this.metadataSeq}`;
+    return new Promise((resolve) => {
+      const timer = window.setTimeout(() => {
+        this.pendingMetadataResolvers.delete(id);
+        resolve({ ok: false, error: 'Waktu tunggu pembaruan judul lewat Worker habis.' });
+      }, 8_000);
+      this.pendingMetadataResolvers.set(id, { timer, resolve });
+      try {
+        ws.send(JSON.stringify({ type: 'metadata', id, song: cleanSong }));
+      } catch {
+        clearTimeout(timer);
+        this.pendingMetadataResolvers.delete(id);
+        resolve({ ok: false, unsupported: true, error: 'Gagal mengirim perintah judul lewat WebSocket.' });
+      }
+    });
+  }
+
   private teardownStreamTransport(): void {
     this.isStreaming = false;
+    this.activeIsCloudflareWorker = false;
     this.lastHealthWarning = null;
     this.streamBytesWarned = false;
     this.streamSilenceWarned = false;
     this.streamUpstreamWarned = false;
     this.streamSilentSince = 0;
+    this.droppedBatchCount = 0;
+    this.lastDropWarnTs = 0;
     this.activeBufferSizeOverride = null;
     this.pendingStreamChunks = [];
     this.pendingStreamBytes = 0;
+    if (this.pendingMetadataResolvers.size > 0) {
+      for (const [, pending] of this.pendingMetadataResolvers) {
+        clearTimeout(pending.timer);
+        pending.resolve({ ok: false, unsupported: true, error: 'Koneksi relay ditutup.' } as {
+          ok: boolean;
+          status?: number;
+          error?: string;
+        });
+      }
+      this.pendingMetadataResolvers.clear();
+    }
     this.streamWorklet?.port.postMessage({
       type: 'config',
       captureEnabled: false,

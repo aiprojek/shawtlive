@@ -30,6 +30,8 @@ interface DevWorkerProbeItem {
   label?: string;
   active?: number;
   max?: number;
+  requiresAuth?: boolean;
+  warning?: string;
   latencyMs?: number;
   error?: string;
 }
@@ -41,6 +43,7 @@ interface ProbeResult {
   max?: number;
   latencyMs?: number;
   requiresAuth?: boolean;
+  warning?: string;
   policy?: { locked?: boolean; allowedBitrates?: number[] };
   error?: string;
   workers?: DevWorkerProbeItem[];
@@ -136,6 +139,7 @@ export function RelayTab({
         active?: number;
         max?: number;
         requiresAuth?: boolean;
+        warning?: string;
         policy?: { locked?: boolean; allowedBitrates?: number[] };
       };
       if (!d || typeof d !== 'object' || d.ok !== true) {
@@ -151,6 +155,7 @@ export function RelayTab({
         active: d.active,
         max: d.max,
         requiresAuth: d.requiresAuth,
+        warning: typeof d.warning === 'string' ? d.warning : undefined,
         policy: d.policy,
         latencyMs: Date.now() - t0,
         checkedAt: Date.now(),
@@ -452,6 +457,12 @@ export function RelayTab({
           {probe1 && !probe1.ok && (
             <p className="mt-3 text-xs text-[#FCA5A5]">{probe1.error}</p>
           )}
+          {probe1?.ok && probe1.requiresAuth === false && (
+            <p className="mt-3 text-xs text-[#FBBF24]">
+              {probe1.warning ||
+                'Worker Jalur 1 belum memasang RELAY_TOKEN. Disarankan mengatur secret RELAY_TOKEN di Cloudflare.'}
+            </p>
+          )}
         </div>
 
         {/* Jalur 2 — Cadangan Pribadi */}
@@ -547,10 +558,18 @@ export function RelayTab({
           </div>
 
           {probe2 && (
-            <div className={`text-xs font-mono-num ${probe2.ok ? 'text-[#4ADE80]' : 'text-[#FCA5A5]'}`}>
-              {probe2.ok
-                ? `Terhubung · ${probe2.label ?? 'Jalur Pribadi'} · ${probe2.active ?? 0}/${probe2.max ?? 3} slot · ${probe2.latencyMs ?? 0} ms`
-                : probe2.error}
+            <div className="space-y-1">
+              <div className={`text-xs font-mono-num ${probe2.ok ? 'text-[#4ADE80]' : 'text-[#FCA5A5]'}`}>
+                {probe2.ok
+                  ? `Terhubung · ${probe2.label ?? 'Jalur Pribadi'} · ${probe2.active ?? 0}/${probe2.max ?? 3} slot · ${probe2.latencyMs ?? 0} ms`
+                  : probe2.error}
+              </div>
+              {probe2.ok && probe2.requiresAuth === false && (
+                <p className="text-[11px] text-[#FBBF24] leading-snug">
+                  {probe2.warning ||
+                    'RELAY_TOKEN belum diatur di Worker ini. Disarankan memasang RELAY_TOKEN agar jalur pribadi tidak dipakai orang lain.'}
+                </p>
+              )}
             </div>
           )}
         </div>

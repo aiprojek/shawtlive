@@ -265,6 +265,7 @@ export default function App() {
   const lastAutoSongRef = useRef('');
   const songDelayTimerRef = useRef<number | null>(null);
   const initialSongSyncTimerRef = useRef<number | null>(null);
+  const initialSongRetryTimerRef = useRef<number | null>(null);
 
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [toast, setToast] = useState<string | null>(null);
@@ -524,11 +525,15 @@ export default function App() {
   }, [addLog, refreshRelayConfig, showToast]);
 
   const sendSongImmediate = useCallback(
-    async (rawTitle: string) => {
+    async (rawTitle: string): Promise<boolean> => {
+      if (initialSongRetryTimerRef.current !== null) {
+        clearTimeout(initialSongRetryTimerRef.current);
+        initialSongRetryTimerRef.current = null;
+      }
       const cfg = configRef.current;
       const srv = cfg.servers.find((s) => s.id === cfg.activeServerId);
       const formatted = `${cfg.stream.songPrefix}${rawTitle}${cfg.stream.songSuffix}`.trim();
-      if (!formatted) return;
+      if (!formatted) return false;
       setCurrentRawSong(rawTitle.trim());
       quickSongDraftRef.current = rawTitle.trim();
       setCurrentSong(formatted);
@@ -538,13 +543,29 @@ export default function App() {
       });
       if (!srv || srv.type === 'whip' || !srv.host.trim() || !navigator.onLine) {
         addLog('info', `Judul lokal diperbarui: ${formatted}`);
-        return;
+        return true;
       }
       if (connectionStateRef.current !== 'live') {
         addLog('info', `Judul "${formatted}" disiapkan dan akan dikirim otomatis saat On Air.`);
         showToast('Judul disiapkan untuk siaran');
-        return;
+        return true;
       }
+
+      if (engineRef.current?.canSendMetadataOverWs()) {
+        const wsRes = await engineRef.current.sendMetadata(formatted);
+        if (!wsRes.unsupported) {
+          if (wsRes.ok) {
+            addLog('success', `Judul lagu terkirim lewat Worker: ${formatted}`);
+            showToast('Judul lagu diperbarui');
+            return true;
+          }
+          const wsErr = wsRes.error || 'Gagal memperbarui judul lagu lewat Worker.';
+          addLog('warn', wsErr);
+          showToast('Judul lagu gagal diperbarui di server');
+          return false;
+        }
+      }
+
       const payload = {
         protocol: srv.type,
         host: srv.host,
@@ -579,7 +600,7 @@ export default function App() {
           if (data.ok) {
             addLog('success', `Judul lagu terkirim: ${formatted}`);
             showToast('Judul lagu diperbarui');
-            return;
+            return true;
           }
           lastErrMsg = data.error || '';
           isAuthRejection = Boolean(
@@ -645,7 +666,7 @@ export default function App() {
               if (wData.ok) {
                 addLog('success', `Judul lagu terkirim lewat Worker: ${formatted}`);
                 showToast('Judul lagu diperbarui');
-                return;
+                return true;
               }
               if (wData.error) lastErrMsg = wData.error;
             }
@@ -658,6 +679,7 @@ export default function App() {
       const finalMsg = lastErrMsg || 'Gagal menghubungi server untuk memperbarui judul lagu.';
       addLog('warn', finalMsg);
       showToast('Judul lagu gagal diperbarui di server');
+      return false;
     },
     [addLog, showToast],
   );
@@ -986,6 +1008,7 @@ export default function App() {
       if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
       if (songDelayTimerRef.current !== null) clearTimeout(songDelayTimerRef.current);
       if (initialSongSyncTimerRef.current !== null) clearTimeout(initialSongSyncTimerRef.current);
+      if (initialSongRetryTimerRef.current !== null) clearTimeout(initialSongRetryTimerRef.current);
       if (reconnectTimerRef.current !== null) clearInterval(reconnectTimerRef.current);
       if (wakeLockRef.current) {
         wakeLockRef.current.release().catch(() => {});
@@ -1184,10 +1207,23 @@ export default function App() {
           if (initialSongSyncTimerRef.current !== null) {
             clearTimeout(initialSongSyncTimerRef.current);
           }
+          if (initialSongRetryTimerRef.current !== null) {
+            clearTimeout(initialSongRetryTimerRef.current);
+            initialSongRetryTimerRef.current = null;
+          }
           initialSongSyncTimerRef.current = window.setTimeout(() => {
             initialSongSyncTimerRef.current = null;
             if (connectionStateRef.current === 'live') {
-              void sendSongImmediate(pendingTitle);
+              void sendSongImmediate(pendingTitle).then((ok) => {
+                if (!ok && connectionStateRef.current === 'live') {
+                  initialSongRetryTimerRef.current = window.setTimeout(() => {
+                    initialSongRetryTimerRef.current = null;
+                    if (connectionStateRef.current === 'live') {
+                      void sendSongImmediate(pendingTitle);
+                    }
+                  }, 5000);
+                }
+              });
             }
           }, 1500);
         }
@@ -1226,6 +1262,14 @@ export default function App() {
       wasLiveRef.current = false;
       reconnectAttemptsRef.current = 0;
       clearReconnect();
+      if (initialSongSyncTimerRef.current !== null) {
+        clearTimeout(initialSongSyncTimerRef.current);
+        initialSongSyncTimerRef.current = null;
+      }
+      if (initialSongRetryTimerRef.current !== null) {
+        clearTimeout(initialSongRetryTimerRef.current);
+        initialSongRetryTimerRef.current = null;
+      }
       await getEngine().stopBroadcast();
       setStreamElapsedSec(0);
       setListeners(null);
