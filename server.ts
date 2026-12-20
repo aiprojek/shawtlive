@@ -12,12 +12,13 @@ import { WebSocketServer, WebSocket } from 'ws';
 import {
   buildFfmpegArgs,
   buildIcecastHandshake,
-  buildMetadataUrl,
+  buildMetadataCandidates,
   buildShoutcastHeaders,
   buildShoutcastPasswordLine,
   clampEncoding,
   cleanHeaderValue,
   explainUpstreamError,
+  inspectMetadataResponse,
   normalizeMountpoint,
   parseListenerCount,
 } from './src/server/icy.ts';
@@ -685,7 +686,7 @@ async function startServer() {
       }
       const resolved = await resolvePublicHost(req.body?.host);
       const port = sanitizePort(req.body?.port);
-      const { url, headers } = buildMetadataUrl({
+      const candidates = buildMetadataCandidates({
         protocol,
         host: resolved.hostname,
         port,
@@ -696,21 +697,38 @@ async function startServer() {
         shoutcastSid: Number(req.body?.shoutcastSid ?? 1),
         song: String(req.body?.song ?? ''),
       });
-      const result = await safeHttpRequest(url, {
-        headers,
-        timeoutMs: 6000,
-        rejectUnauthorized: req.body?.rejectUnauthorized ?? true,
-        ca: sanitizeCustomCa(req.body?.customCa),
-      });
-      if (result.status >= 200 && result.status < 300) {
-        res.json({ ok: true, status: result.status });
-      } else {
-        res.status(502).json({
-          ok: false,
-          status: result.status,
-          error: `Server menolak pembaruan lagu (HTTP ${result.status}).`,
-        });
+
+      let lastStatus = 502;
+      let lastError = 'Gagal memperbarui metadata lagu.';
+      let allNetworkFailed = true;
+
+      for (const cand of candidates) {
+        try {
+          const result = await safeHttpRequest(cand.url, {
+            headers: cand.headers,
+            timeoutMs: 6000,
+            maxBytes: 16 * 1024,
+            rejectUnauthorized: req.body?.rejectUnauthorized ?? true,
+            ca: sanitizeCustomCa(req.body?.customCa),
+          });
+          allNetworkFailed = false;
+          const check = inspectMetadataResponse(protocol, result.status, result.text);
+          if (check.ok) {
+            res.json({ ok: true, status: result.status, method: cand.label });
+            return;
+          }
+          lastStatus = result.status;
+          lastError = check.reason || `Server menolak pembaruan lagu (HTTP ${result.status}).`;
+        } catch (err) {
+          lastError = safeServerErrorMessage(err, 'Gagal memperbarui metadata lagu.');
+        }
       }
+
+      res.status(allNetworkFailed ? 502 : 502).json({
+        ok: false,
+        status: lastStatus,
+        error: lastError,
+      });
     } catch (err) {
       res.status(400).json({
         ok: false,

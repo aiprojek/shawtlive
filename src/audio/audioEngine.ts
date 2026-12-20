@@ -34,6 +34,7 @@ export interface EngineCallbacks {
     bytesSent?: number;
     latencyMs?: number | null;
     error?: string | null;
+    healthWarning?: string | null;
     slotInfo?: { active: number; max: number } | null;
   }) => void;
   onRecordProgress: (bytes: number) => void;
@@ -210,6 +211,16 @@ export class ShawtAudioEngine {
   private broadcastAttemptId = 0;
   private activeStreamEngine: 'client-mp3' | 'server-ffmpeg' = 'client-mp3';
   private masterMuted = false;
+  private currentAudioMode: AudioSettings['secondaryMode'] = 'none';
+  private currentPrimaryMuted = false;
+  private currentSecondaryMuted = false;
+  private currentCrossfader = 0;
+  private streamConnectedTs = 0;
+  private streamSilentSince = 0;
+  private streamSilenceWarned = false;
+  private streamBytesWarned = false;
+  private streamUpstreamWarned = false;
+  private lastHealthWarning: string | null = null;
 
   // Talkover / Auto-Ducking / PTT / Soundboard
   private duckingEnabled = false;
@@ -562,6 +573,19 @@ export class ShawtAudioEngine {
             this.callbacks.onLog('warn', 'Perangkat mikrofon utama terputus di tengah siaran.');
           }
         };
+        track.onmute = () => {
+          if (this.primaryStream === stream && this.isStreaming) {
+            this.callbacks.onLog(
+              'warn',
+              'Mikrofon utama dibisukan oleh perangkat/sistem (mis. saat aplikasi di latar belakang atau dipakai aplikasi lain).',
+            );
+          }
+        };
+        track.onunmute = () => {
+          if (this.primaryStream === stream && this.isStreaming) {
+            this.callbacks.onLog('info', 'Mikrofon utama kembali mengirimkan suara.');
+          }
+        };
       });
       this.primarySource = this.ctx.createMediaStreamSource(stream);
       this.primarySource.connect(this.primaryGain);
@@ -724,6 +748,7 @@ export class ShawtAudioEngine {
       el.crossOrigin = 'anonymous';
       el.preload = 'auto';
       el.addEventListener('play', () => {
+        void this.resumeIfSuspended();
         if (this.deckTrackName && this.deckTrackName !== this.lastEmittedDeckTrack) {
           this.lastEmittedDeckTrack = this.deckTrackName;
           this.callbacks.onDeckTrackName?.(this.deckTrackName);
@@ -754,6 +779,7 @@ export class ShawtAudioEngine {
     this.callbacks.onDeckTrackLoaded?.(this.deckTrackName);
     this.callbacks.onLog('info', `File deck dimuat: ${file.name}`);
     if (autoPlay) {
+      void this.resumeIfSuspended();
       this.deckAudioEl.play().catch(() => {});
     }
   }
@@ -776,6 +802,10 @@ export class ShawtAudioEngine {
     this.signalThresholdDb = audio.signalThresholdDb;
     this.silenceThresholdDb = audio.silenceThresholdDb;
     this.configuredBufferSize = audio.bufferSize;
+    this.currentAudioMode = audio.secondaryMode;
+    this.currentPrimaryMuted = Boolean(audio.primaryMuted);
+    this.currentSecondaryMuted = Boolean(audio.secondaryMuted);
+    this.currentCrossfader = audio.crossfader ?? 0;
     this.duckingEnabled = Boolean(audio.duckingEnabled);
     this.duckingDepthDb = audio.duckingDepthDb ?? -12;
     this.duckingThresholdDb = audio.duckingThresholdDb ?? -32;
@@ -1096,6 +1126,24 @@ export class ShawtAudioEngine {
         silenceSec: this.silenceSec,
         hasSignal,
       });
+
+      if (this.isStreaming && this.bytesSent > 0) {
+        const nowMs = Date.now();
+        if (maxPeak >= -55) {
+          this.streamSilentSince = 0;
+          this.streamSilenceWarned = false;
+          this.emitHealthWarning(null);
+        } else if (maxPeak < -65 && nowMs - this.streamConnectedTs >= 6000) {
+          if (this.streamSilentSince === 0) {
+            this.streamSilentSince = nowMs;
+          } else if (nowMs - this.streamSilentSince >= 6000 && !this.streamSilenceWarned) {
+            this.streamSilenceWarned = true;
+            const diag = this.diagnoseSilentInput();
+            this.callbacks.onLog('warn', diag);
+            this.emitHealthWarning(diag);
+          }
+        }
+      }
       return;
     }
 
@@ -1148,6 +1196,38 @@ export class ShawtAudioEngine {
     } catch {
       // ignore if port/buffer detached during teardown
     }
+  }
+
+  private emitHealthWarning(warning: string | null): void {
+    if (warning === this.lastHealthWarning) return;
+    this.lastHealthWarning = warning;
+    if (this.isStreaming) {
+      this.callbacks.onStreamState({ status: 'live', healthWarning: warning });
+    }
+  }
+
+  private diagnoseSilentInput(): string {
+    if (this.masterMuted) {
+      return 'Bisu Siaran (Mute) sedang aktif — audio ke server dibisukan.';
+    }
+    if (this.pttEnabled && !this.pttPressed) {
+      return 'Mode PTT aktif — tahan tombol PTT untuk mengirim suara mikrofon.';
+    }
+    const primaryTrack = this.primaryStream?.getAudioTracks()[0];
+    if (this.currentPrimaryMuted && this.currentAudioMode === 'none') {
+      return 'Input mikrofon utama sedang dibisukan.';
+    }
+    if (
+      this.currentAudioMode === 'file' &&
+      (!this.deckAudioEl || this.deckAudioEl.paused) &&
+      (this.currentPrimaryMuted || this.currentCrossfader >= 0.85)
+    ) {
+      return 'Web Deck belum diputar. Tekan Play pada Web Deck atau aktifkan mikrofon utama.';
+    }
+    if (primaryTrack && (primaryTrack.muted || primaryTrack.readyState !== 'live')) {
+      return 'Mikrofon dibisukan oleh perangkat/OS (mis. saat aplikasi di latar belakang atau dipakai aplikasi lain).';
+    }
+    return 'Data siaran terkirim, tetapi sinyal audio sangat sunyi (< -65 dBFS). Mulai bicara, putar lagu di Web Deck, atau cek mikrofon.';
   }
 
   async startBroadcast(args: StreamStartArgs): Promise<void> {
@@ -1511,6 +1591,12 @@ export class ShawtAudioEngine {
           settled = true;
           this.activeStreamEngine = eff.engine;
           this.configuredBufferSize = audio.bufferSize;
+          this.streamConnectedTs = Date.now();
+          this.streamSilentSince = 0;
+          this.streamSilenceWarned = false;
+          this.streamBytesWarned = false;
+          this.streamUpstreamWarned = false;
+          this.lastHealthWarning = null;
           this.startBackgroundKeepalive();
           this.startStreamWorker(eff);
           this.isStreaming = true;
@@ -1527,6 +1613,7 @@ export class ShawtAudioEngine {
             bytesSent: 0,
             latencyMs: null,
             error: null,
+            healthWarning: null,
             slotInfo: max > 0 ? { active, max } : null,
           });
           const sendPing = () => {
@@ -1547,15 +1634,22 @@ export class ShawtAudioEngine {
             this.bytesWatchdogTimer = null;
             if (!this.isStreaming || this.ws !== ws) return;
             if (this.bytesSent === 0) {
+              void this.resumeIfSuspended();
               this.startBackgroundKeepalive();
               this.streamWorklet?.port.postMessage({
                 type: 'config',
                 bufferSize: eff.bufferSize,
                 captureEnabled: true,
               });
-              if (this.ctx?.state === 'suspended') {
-                this.callbacks.onLog('warn', 'Audio browser tertahan; mencoba mengaktifkan ulang agar data suara terkirim.');
+              const warnMsg =
+                this.ctx?.state === 'suspended'
+                  ? 'Audio browser tertahan oleh sistem (0 B terkirim). Ketuk layar atau aktifkan ulang Audio Aktif.'
+                  : 'Belum ada data audio (0 B) terkirim ke server. Pastikan Audio Aktif dan halaman tidak tertahan browser.';
+              if (!this.streamBytesWarned) {
+                this.streamBytesWarned = true;
+                this.callbacks.onLog('warn', warnMsg);
               }
+              this.emitHealthWarning(warnMsg);
             }
           }, 4000);
           resolve();
@@ -1571,6 +1665,12 @@ export class ShawtAudioEngine {
             this.activeStreamEngine === 'server-ffmpeg' && hasServerBytes
               ? serverBytes
               : Math.max(this.bytesSent, serverBytes);
+          if (hasServerBytes && this.bytesSent > 16384 && serverBytes === 0 && !this.streamUpstreamWarned) {
+            this.streamUpstreamWarned = true;
+            const msgWarn = 'Data audio belum diteruskan ke server radio oleh relay. Cek koneksi server tujuan.';
+            this.callbacks.onLog('warn', msgWarn);
+            this.emitHealthWarning(msgWarn);
+          }
           const active = Number(msg.active ?? 0);
           const max = Number(msg.max ?? 0);
           this.callbacks.onStreamState({
@@ -1661,6 +1761,10 @@ export class ShawtAudioEngine {
         if (this.ws.bufferedAmount + merged.byteLength <= eff.maxPendingBytes) {
           this.ws.send(merged);
           this.bytesSent += merged.byteLength;
+          if (this.streamBytesWarned && this.bytesSent > 0) {
+            this.streamBytesWarned = false;
+            this.emitHealthWarning(null);
+          }
           if (this.activeStreamEngine !== 'server-ffmpeg') {
             const now = Date.now();
             if (now - this.lastBytesEmitTs >= 1500) {
@@ -1747,6 +1851,11 @@ export class ShawtAudioEngine {
 
   private teardownStreamTransport(): void {
     this.isStreaming = false;
+    this.lastHealthWarning = null;
+    this.streamBytesWarned = false;
+    this.streamSilenceWarned = false;
+    this.streamUpstreamWarned = false;
+    this.streamSilentSince = 0;
     this.activeBufferSizeOverride = null;
     this.pendingStreamChunks = [];
     this.pendingStreamBytes = 0;
@@ -1809,6 +1918,7 @@ export class ShawtAudioEngine {
         activePathLabel: '',
         latencyMs: null,
         error: null,
+        healthWarning: null,
       });
     }
   }

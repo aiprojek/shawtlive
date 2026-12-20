@@ -320,6 +320,94 @@ export function buildFfmpegArgs(enc: EncodingPayload, opts?: { hasLibfdkAac?: bo
   return args;
 }
 
+export interface MetadataCandidate {
+  url: string;
+  headers: Record<string, string>;
+  label: string;
+}
+
+export function buildMetadataCandidates(params: {
+  protocol: ServerProtocol;
+  host: string;
+  port: number;
+  tls?: boolean;
+  mountpoint?: string;
+  username?: string;
+  password: string;
+  shoutcastSid?: number;
+  song: string;
+}): MetadataCandidate[] {
+  const scheme = params.tls ? 'https' : 'http';
+  const song = cleanHeaderValue(params.song, 300);
+  const formattedHost = formatHostForUrl(params.host);
+  const pass = cleanSecretValue(params.password, 256);
+  const user = cleanHeaderValue(params.username || '', 128);
+  const ua = 'Mozilla/5.0 (ShawtLive; BUTT-compatible)';
+
+  if (params.protocol === 'icecast' || params.protocol === 'radioco') {
+    const mount = normalizeMountpoint(params.mountpoint);
+    const effectiveUser = user || 'source';
+    const auth = Buffer.from(`${effectiveUser}:${pass}`, 'utf8').toString('base64');
+    // BUTT 1.47.0: URL-encode mountpoint when submitting a new song
+    const qs = `mode=updinfo&mount=${encodeURIComponent(mount)}&song=${encodeURIComponent(song)}`;
+    return [
+      {
+        label: 'icecast-basic',
+        url: `${scheme}://${formattedHost}:${params.port}/admin/metadata?${qs}`,
+        headers: { Authorization: `Basic ${auth}`, 'User-Agent': ua },
+      },
+    ];
+  }
+
+  const rawSid = params.shoutcastSid ?? 1;
+  const sid = Number.isInteger(rawSid) && rawSid >= 1 ? rawSid : 1;
+  const encodedSong = encodeURIComponent(song);
+  const encodedPass = encodeURIComponent(pass);
+  const candidates: MetadataCandidate[] = [];
+
+  if (params.protocol === 'shoutcast2' && user) {
+    const combinedPass = `${user}:${pass}`;
+    candidates.push({
+      label: 'sc2-userpass-query',
+      url: `${scheme}://${formattedHost}:${params.port}/admin.cgi?pass=${encodeURIComponent(combinedPass)}&sid=${sid}&mode=updinfo&song=${encodedSong}`,
+      headers: { 'User-Agent': ua },
+    });
+    candidates.push({
+      label: 'sc2-userpass-basic',
+      url: `${scheme}://${formattedHost}:${params.port}/admin.cgi?pass=${encodedPass}&sid=${sid}&mode=updinfo&song=${encodedSong}`,
+      headers: {
+        Authorization: `Basic ${Buffer.from(combinedPass, 'utf8').toString('base64')}`,
+        'User-Agent': ua,
+      },
+    });
+  }
+
+  candidates.push({
+    label: 'sc-pass-sid',
+    url: `${scheme}://${formattedHost}:${params.port}/admin.cgi?pass=${encodedPass}&sid=${sid}&mode=updinfo&song=${encodedSong}`,
+    headers: { 'User-Agent': ua },
+  });
+
+  candidates.push({
+    label: 'sc-admin-basic',
+    url: `${scheme}://${formattedHost}:${params.port}/admin.cgi?pass=${encodedPass}&sid=${sid}&mode=updinfo&song=${encodedSong}`,
+    headers: {
+      Authorization: `Basic ${Buffer.from(`admin:${pass}`, 'utf8').toString('base64')}`,
+      'User-Agent': ua,
+    },
+  });
+
+  if (params.protocol === 'shoutcast1' || sid === 1) {
+    candidates.push({
+      label: 'sc1-legacy-no-sid',
+      url: `${scheme}://${formattedHost}:${params.port}/admin.cgi?mode=updinfo&pass=${encodedPass}&song=${encodedSong}`,
+      headers: { 'User-Agent': ua },
+    });
+  }
+
+  return candidates;
+}
+
 export function buildMetadataUrl(params: {
   protocol: ServerProtocol;
   host: string;
@@ -331,34 +419,38 @@ export function buildMetadataUrl(params: {
   shoutcastSid?: number;
   song: string;
 }): { url: string; headers: Record<string, string> } {
-  const scheme = params.tls ? 'https' : 'http';
-  const song = cleanHeaderValue(params.song, 300);
+  const first = buildMetadataCandidates(params)[0];
+  return { url: first.url, headers: first.headers };
+}
 
-  const formattedHost = formatHostForUrl(params.host);
-
-  if (params.protocol === 'icecast' || params.protocol === 'radioco') {
-    const mount = normalizeMountpoint(params.mountpoint);
-    const user = cleanHeaderValue(params.username || 'source', 128) || 'source';
-    const pass = cleanSecretValue(params.password, 256);
-    const auth = Buffer.from(`${user}:${pass}`, 'utf8').toString('base64');
-    // BUTT 1.47.0: URL-encode mountpoint when submitting a new song
-    const qs = `mode=updinfo&mount=${encodeURIComponent(mount)}&song=${encodeURIComponent(song)}`;
-    return {
-      url: `${scheme}://${formattedHost}:${params.port}/admin/metadata?${qs}`,
-      headers: { Authorization: `Basic ${auth}` },
-    };
+export function inspectMetadataResponse(
+  protocol: ServerProtocol,
+  status: number,
+  bodyText: string,
+): { ok: boolean; reason?: string } {
+  if (status < 200 || status >= 300) {
+    if (status === 401 || status === 403) {
+      return { ok: false, reason: `Otentikasi pembaruan judul ditolak server (HTTP ${status}). Periksa password/username admin atau source.` };
+    }
+    return { ok: false, reason: `Server menolak pembaruan lagu (HTTP ${status}).` };
   }
 
-  // SHOUTcast v1 / v2 — BUTT 1.47.0: URL-encode password when submitting a new song
-  const pass = cleanSecretValue(params.password, 256);
-  const sid = Number.isInteger(params.shoutcastSid) && (params.shoutcastSid ?? 1) >= 1
-    ? params.shoutcastSid
-    : 1;
-  const qs = `pass=${encodeURIComponent(pass)}&sid=${sid}&mode=updinfo&song=${encodeURIComponent(song)}`;
-  return {
-    url: `${scheme}://${formattedHost}:${params.port}/admin.cgi?${qs}`,
-    headers: { 'User-Agent': 'Mozilla/5.0 (ShawtLive; BUTT-compatible)' },
-  };
+  if (protocol === 'shoutcast1' || protocol === 'shoutcast2') {
+    const text = String(bodyText || '');
+    if (
+      /\b(invalid password|invalid administrator password|wrong password|unauthorized|not authorized|access denied)\b/i.test(text)
+    ) {
+      return { ok: false, reason: 'Password admin/source SHOUTcast ditolak saat memperbarui judul lagu.' };
+    }
+    if (/\b(stream not found|no such stream|invalid sid|unknown stream)\b/i.test(text)) {
+      return { ok: false, reason: 'Stream ID (SID) SHOUTcast tidak ditemukan atau belum aktif.' };
+    }
+    if (/<form\b/i.test(text) && /type\s*=\s*["']?password["']?/i.test(text)) {
+      return { ok: false, reason: 'SHOUTcast meminta login admin (password ditolak untuk pembaruan judul).' };
+    }
+  }
+
+  return { ok: true };
 }
 
 export function parseListenerCount(

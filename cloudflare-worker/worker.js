@@ -616,62 +616,219 @@ function buildShoutcastHeaders(cfg) {
   return lines.join('\r\n');
 }
 
+function inspectWorkerMetadataResponse(protocol, status, bodyText) {
+  if (status < 200 || status >= 300) {
+    if (status === 401 || status === 403) {
+      return {
+        ok: false,
+        reason: `Otentikasi pembaruan judul ditolak server (HTTP ${status}). Periksa password/username admin atau source.`,
+      };
+    }
+    return { ok: false, reason: `Server menolak pembaruan lagu (HTTP ${status}).` };
+  }
+  if (protocol === 'shoutcast1' || protocol === 'shoutcast2') {
+    const text = String(bodyText || '');
+    if (
+      /\b(invalid password|invalid administrator password|wrong password|unauthorized|not authorized|access denied)\b/i.test(text)
+    ) {
+      return { ok: false, reason: 'Password admin/source SHOUTcast ditolak saat memperbarui judul lagu.' };
+    }
+    if (/\b(stream not found|no such stream|invalid sid|unknown stream)\b/i.test(text)) {
+      return { ok: false, reason: 'Stream ID (SID) SHOUTcast tidak ditemukan atau belum aktif.' };
+    }
+    if (/<form\b/i.test(text) && /type\s*=\s*["']?password["']?/i.test(text)) {
+      return { ok: false, reason: 'SHOUTcast meminta login admin (password ditolak untuk pembaruan judul).' };
+    }
+  }
+  return { ok: true };
+}
+
+async function sendHttpMetadataOverSocket({ hostname, hostHeader, port, tls, pathAndQuery, extraHeaders }) {
+  const socket = connect(
+    { hostname, port },
+    { secureTransport: tls ? 'on' : 'off', allowHalfOpen: false },
+  );
+  const w = socket.writable.getWriter();
+  const r = socket.readable.getReader();
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+
+  try {
+    const reqLines = [
+      `GET ${pathAndQuery} HTTP/1.1`,
+      `Host: ${hostHeader}`,
+      'Connection: close',
+    ];
+    for (const [k, v] of Object.entries(extraHeaders || {})) {
+      reqLines.push(`${k}: ${clean(v, 512)}`);
+    }
+    reqLines.push('', '');
+    await w.write(enc.encode(reqLines.join('\r\n')));
+
+    let raw = '';
+    const deadline = Date.now() + 6000;
+    while (raw.length < 24 * 1024) {
+      const rem = deadline - Date.now();
+      if (rem <= 0) break;
+      const { value, done } = await readWithTimeout(r, rem);
+      if (value && value.byteLength > 0) {
+        raw += dec.decode(value, { stream: !done });
+        if (raw.includes('\r\n\r\n') && raw.length >= 2048) break;
+      }
+      if (done) break;
+    }
+
+    const headerEnd = raw.indexOf('\r\n\r\n');
+    const head = headerEnd >= 0 ? raw.slice(0, headerEnd) : raw;
+    const bodyText = headerEnd >= 0 ? raw.slice(headerEnd + 4) : '';
+    const statusLine = head.split(/\r?\n/)[0] || '';
+    const match = statusLine.match(/HTTP\/\d\.\d\s+(\d{3})/i);
+    if (!match) {
+      throw new Error('Respons HTTP server tidak valid.');
+    }
+    return { status: Number.parseInt(match[1], 10), text: bodyText };
+  } finally {
+    try { r.releaseLock(); } catch {}
+    try { w.releaseLock(); } catch {}
+    try { await socket.close(); } catch {}
+  }
+}
+
 async function handleMetadata(request, env, headers) {
   const jsonHeaders = { ...headers, 'Content-Type': 'application/json' };
   const authHeader = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '');
   if (!(await verifyTokenOrTicket(authHeader, env.RELAY_TOKEN))) {
-    return new Response(JSON.stringify({ error: 'Token worker tidak valid.' }), { status: 401, headers: jsonHeaders });
+    return new Response(JSON.stringify({ ok: false, error: 'Token worker tidak valid.' }), { status: 401, headers: jsonHeaders });
   }
   const parsed = await readJsonLimited(request, MAX_METADATA_BODY_BYTES);
   if (!parsed.ok) {
-    return new Response(JSON.stringify({ error: parsed.error }), { status: parsed.status, headers: jsonHeaders });
+    return new Response(JSON.stringify({ ok: false, error: parsed.error }), { status: parsed.status, headers: jsonHeaders });
   }
   const body = parsed.data;
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
-    return new Response(JSON.stringify({ error: 'Permintaan tidak valid.' }), { status: 400, headers: jsonHeaders });
+    return new Response(JSON.stringify({ ok: false, error: 'Permintaan tidak valid.' }), { status: 400, headers: jsonHeaders });
   }
   if (!['icecast', 'radioco', 'shoutcast1', 'shoutcast2'].includes(body.protocol)) {
-    return new Response(JSON.stringify({ error: 'Protokol server tidak didukung.' }), { status: 400, headers: jsonHeaders });
+    return new Response(JSON.stringify({ ok: false, error: 'Protokol server tidak didukung.' }), { status: 400, headers: jsonHeaders });
   }
   if (isBlockedTarget(body.host)) {
-    return new Response(JSON.stringify({ error: 'Host tidak diizinkan.' }), { status: 400, headers: jsonHeaders });
+    return new Response(JSON.stringify({ ok: false, error: 'Host tidak diizinkan.' }), { status: 400, headers: jsonHeaders });
   }
   const port = Number(body.port);
   if (!isValidPublicPort(port)) {
-    return new Response(JSON.stringify({ error: 'Port tidak valid atau diblokir.' }), { status: 400, headers: jsonHeaders });
+    return new Response(JSON.stringify({ ok: false, error: 'Port tidak valid atau diblokir.' }), { status: 400, headers: jsonHeaders });
   }
-  const scheme = body.tls ? 'https' : 'http';
+
+  const tls = Boolean(body.tls);
+  const scheme = tls ? 'https' : 'http';
+  const rawHostname = String(body.host || '').trim().replace(/^\[|\]$/g, '');
   const safeHost = formatHostForUrl(body.host);
+  const hostHeader = port === (tls ? 443 : 80) ? safeHost : `${safeHost}:${port}`;
   const song = clean(body.song, 300);
-  let url;
-  const reqHeaders = { 'User-Agent': 'Mozilla/5.0 (ShawtLive-Worker)' };
+  const ua = 'Mozilla/5.0 (ShawtLive; BUTT-compatible)';
+  const candidates = [];
 
   if (body.protocol === 'icecast' || body.protocol === 'radioco') {
     const rawMount = clean(body.mountpoint || '/stream').replace(/\s+/g, '');
     const mount = rawMount.startsWith('/') ? rawMount : `/${rawMount}`;
     const user = clean(body.username || 'source', 128) || 'source';
     const pass = cleanSecret(body.password, 256);
-    reqHeaders.Authorization = `Basic ${toBase64(`${user}:${pass}`)}`;
-    url = `${scheme}://${safeHost}:${port}/admin/metadata?mode=updinfo&mount=${encodeURIComponent(mount)}&song=${encodeURIComponent(song)}`;
+    const path = `/admin/metadata?mode=updinfo&mount=${encodeURIComponent(mount)}&song=${encodeURIComponent(song)}`;
+    candidates.push({
+      path,
+      headers: { Authorization: `Basic ${toBase64(`${user}:${pass}`)}`, 'User-Agent': ua },
+    });
   } else {
     const pass = cleanSecret(body.password, 256);
+    const user = clean(body.username || '', 128);
     const rawSid = Number(body.shoutcastSid ?? 1);
     const sid = Number.isInteger(rawSid) && rawSid >= 1 ? rawSid : 1;
-    url = `${scheme}://${safeHost}:${port}/admin.cgi?pass=${encodeURIComponent(pass)}&sid=${sid}&mode=updinfo&song=${encodeURIComponent(song)}`;
+    const encSong = encodeURIComponent(song);
+    const encPass = encodeURIComponent(pass);
+    if (body.protocol === 'shoutcast2' && user) {
+      const combined = `${user}:${pass}`;
+      candidates.push({
+        path: `/admin.cgi?pass=${encodeURIComponent(combined)}&sid=${sid}&mode=updinfo&song=${encSong}`,
+        headers: { 'User-Agent': ua },
+      });
+      candidates.push({
+        path: `/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
+        headers: { Authorization: `Basic ${toBase64(combined)}`, 'User-Agent': ua },
+      });
+    }
+    candidates.push({
+      path: `/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
+      headers: { 'User-Agent': ua },
+    });
+    candidates.push({
+      path: `/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
+      headers: { Authorization: `Basic ${toBase64(`admin:${pass}`)}`, 'User-Agent': ua },
+    });
+    if (body.protocol === 'shoutcast1' || sid === 1) {
+      candidates.push({
+        path: `/admin.cgi?mode=updinfo&pass=${encPass}&song=${encSong}`,
+        headers: { 'User-Agent': ua },
+      });
+    }
   }
 
-  const res = await fetch(url, {
-    headers: reqHeaders,
-    redirect: 'error',
-    signal: AbortSignal.timeout(6000),
-  });
-  try {
-    await res.body?.cancel();
-  } catch {
-    // ignore cancel errors
+  let lastStatus = 502;
+  let lastError = 'Gagal mengirim metadata ke server radio tujuan.';
+  let socketFallback = false;
+
+  for (const cand of candidates) {
+    let status = 0;
+    let text = '';
+    let gotResponse = false;
+
+    if (!socketFallback) {
+      try {
+        const res = await fetch(`${scheme}://${safeHost}:${port}${cand.path}`, {
+          headers: cand.headers,
+          redirect: 'error',
+          signal: AbortSignal.timeout(5000),
+        });
+        status = res.status;
+        text = (await res.text()).slice(0, 16 * 1024);
+        gotResponse = true;
+      } catch {
+        socketFallback = true;
+      }
+    }
+
+    if (!gotResponse) {
+      try {
+        const sockRes = await sendHttpMetadataOverSocket({
+          hostname: rawHostname,
+          hostHeader,
+          port,
+          tls,
+          pathAndQuery: cand.path,
+          extraHeaders: cand.headers,
+        });
+        status = sockRes.status;
+        text = sockRes.text;
+        gotResponse = true;
+      } catch {
+        gotResponse = false;
+      }
+    }
+
+    if (gotResponse) {
+      const check = inspectWorkerMetadataResponse(body.protocol, status, text);
+      if (check.ok) {
+        return new Response(JSON.stringify({ ok: true, status }), {
+          status: 200,
+          headers: jsonHeaders,
+        });
+      }
+      lastStatus = status;
+      lastError = check.reason || `Server menolak pembaruan lagu (HTTP ${status}).`;
+    }
   }
-  return new Response(JSON.stringify({ ok: res.ok, status: res.status }), {
-    status: res.ok ? 200 : 502,
+
+  return new Response(JSON.stringify({ ok: false, status: lastStatus, error: lastError }), {
+    status: 502,
     headers: jsonHeaders,
   });
 }

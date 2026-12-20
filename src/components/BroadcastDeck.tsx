@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { FormEvent, RefObject } from 'react';
 import {
+  AlertTriangle,
   ChevronRight,
   Circle,
   Loader2,
@@ -70,6 +71,8 @@ export function BroadcastDeck({
   soundboardPads = [],
   playingPadIds,
   onTriggerSoundboardPad,
+  healthWarning = null,
+  onDraftSongChange,
 }: {
   config: ShawtConfig;
   activeServer: ServerProfile | null;
@@ -110,6 +113,8 @@ export function BroadcastDeck({
   soundboardPads?: SoundboardPadMeta[];
   playingPadIds?: ReadonlySet<string>;
   onTriggerSoundboardPad?: (padId: string) => void;
+  healthWarning?: string | null;
+  onDraftSongChange?: (draft: string) => void;
 }) {
   const rawSongValue = currentRawSong ?? currentSong;
   const [songDraft, setSongDraft] = useState(rawSongValue);
@@ -314,6 +319,16 @@ export function BroadcastDeck({
           className="rounded-xl bg-[#2A1717] border border-[#E5483F]/35 px-3.5 py-2.5 text-xs text-[#FCA5A5] leading-relaxed"
         >
           {connectionError}
+        </div>
+      )}
+
+      {isLive && healthWarning && (
+        <div
+          role="status"
+          className="flex items-start gap-2 rounded-xl bg-[#1F1A10] border border-[#F59E0B]/35 px-3.5 py-2.5 text-xs text-[#FDE68A] leading-relaxed"
+        >
+          <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#FBBF24]" aria-hidden="true" />
+          <span>{healthWarning}</span>
         </div>
       )}
 
@@ -568,7 +583,11 @@ export function BroadcastDeck({
             id="quick-song-input"
             type="text"
             value={songDraft}
-            onChange={(e) => setSongDraft(e.target.value)}
+            onChange={(e) => {
+              const v = e.target.value;
+              setSongDraft(v);
+              onDraftSongChange?.(v);
+            }}
             placeholder="Artis - Judul Lagu"
             className="min-w-0 flex-1 min-h-[44px] rounded-xl bg-[#1A1D22] border border-white/[0.09] px-3.5 text-base sm:text-sm text-[#F3F4F6] placeholder:text-[#6B7280] focus:border-[#E5483F]/70 focus:outline-none"
           />

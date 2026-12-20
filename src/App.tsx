@@ -163,6 +163,16 @@ function useIsDesktop(): boolean {
   return isDesktop;
 }
 
+function normalizeWorkerHttpBase(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  let base = trimmed;
+  if (/^wss:\/\//i.test(base)) base = `https://${base.slice(6)}`;
+  else if (/^ws:\/\//i.test(base)) base = `http://${base.slice(5)}`;
+  else if (!/^https?:\/\//i.test(base)) base = `https://${base}`;
+  return base.replace(/\/(ws|health|metadata)$/i, '');
+}
+
 export default function App() {
   const isDesktop = useIsDesktop();
   const [config, setConfig] = useState<ShawtConfig>(() => createDefaultConfig());
@@ -182,6 +192,8 @@ export default function App() {
   const [moreSub, setMoreSub] = useState<MoreSubTab>('misc');
 
   const [relayServerConfig, setRelayServerConfig] = useState<RelayServerConfig>(INITIAL_RELAY_CFG);
+  const relayServerConfigRef = useRef(relayServerConfig);
+  relayServerConfigRef.current = relayServerConfig;
   const [relayConfigLoaded, setRelayConfigLoaded] = useState(false);
   const [activeSlotInfo, setActiveSlotInfo] = useState<{ active: number; max: number } | null>(null);
 
@@ -224,6 +236,7 @@ export default function App() {
 
   const [connectionState, setConnectionState] = useState<ConnectionState>('idle');
   const [connectionError, setConnectionError] = useState<string | null>(null);
+  const [streamHealthWarning, setStreamHealthWarning] = useState<string | null>(null);
   const [activePath, setActivePath] = useState<RelayPathChoice | 'whip' | null>(null);
   const [activePathLabel, setActivePathLabel] = useState('');
   const [streamElapsedSec, setStreamElapsedSec] = useState(0);
@@ -246,6 +259,7 @@ export default function App() {
   const [currentRawSong, setCurrentRawSong] = useState('');
   const currentRawSongRef = useRef(currentRawSong);
   currentRawSongRef.current = currentRawSong;
+  const quickSongDraftRef = useRef('');
   const [songFileName, setSongFileName] = useState('');
   const songFileHandleRef = useRef<FileHandleLike | null>(null);
   const lastAutoSongRef = useRef('');
@@ -516,6 +530,7 @@ export default function App() {
       const formatted = `${cfg.stream.songPrefix}${rawTitle}${cfg.stream.songSuffix}`.trim();
       if (!formatted) return;
       setCurrentRawSong(rawTitle.trim());
+      quickSongDraftRef.current = rawTitle.trim();
       setCurrentSong(formatted);
       setConfig((prev) => {
         const dedup = [rawTitle, ...prev.stream.songHistory.filter((t) => t !== rawTitle)].slice(0, 12);
@@ -530,43 +545,119 @@ export default function App() {
         showToast('Judul disiapkan untuk siaran');
         return;
       }
+      const payload = {
+        protocol: srv.type,
+        host: srv.host,
+        port: srv.port,
+        tls: srv.tls,
+        mountpoint: srv.mountpoint,
+        username: srv.username,
+        password: srv.password,
+        shoutcastSid: srv.shoutcastSid,
+        rejectUnauthorized: !cfg.tls.ignoreCertErrors,
+        customCa: cfg.tls.customCaPem || undefined,
+        song: formatted,
+      };
+      const payloadJson = JSON.stringify(payload);
+
+      let lastErrMsg = '';
+      let isAuthRejection = false;
+
       try {
         const res = await fetchWithTimeout(
           '/api/metadata',
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              protocol: srv.type,
-              host: srv.host,
-              port: srv.port,
-              tls: srv.tls,
-              mountpoint: srv.mountpoint,
-              username: srv.username,
-              password: srv.password,
-              shoutcastSid: srv.shoutcastSid,
-              rejectUnauthorized: !cfg.tls.ignoreCertErrors,
-              customCa: cfg.tls.customCaPem || undefined,
-              song: formatted,
-            }),
+            body: payloadJson,
           },
           8_000,
         );
         const ct = (res.headers.get('content-type') || '').toLowerCase();
-        if (!ct.includes('application/json')) {
-          addLog('warn', 'Server metadata tidak mengembalikan respons JSON yang valid.');
-          return;
-        }
-        const data = (await res.json()) as { ok?: boolean; error?: string };
-        if (data.ok) {
-          addLog('success', `Judul lagu terkirim: ${formatted}`);
-          showToast('Judul lagu diperbarui');
-        } else {
-          addLog('warn', data.error || 'Gagal memperbarui judul lagu di server.');
+        if (ct.includes('application/json')) {
+          const data = (await res.json()) as { ok?: boolean; status?: number; error?: string };
+          if (data.ok) {
+            addLog('success', `Judul lagu terkirim: ${formatted}`);
+            showToast('Judul lagu diperbarui');
+            return;
+          }
+          lastErrMsg = data.error || '';
+          isAuthRejection = Boolean(
+            (data.status === 401 || data.status === 403) ||
+              /\b(password|otentikasi|stream id|sid|login)\b/i.test(lastErrMsg),
+          );
         }
       } catch {
-        addLog('warn', 'Gagal menghubungi server untuk memperbarui judul lagu.');
+        // Coba fallback lewat Cloudflare Worker jika /api/metadata gagal menjangkau port server (mis. :8000 di Pages)
       }
+
+      if (!isAuthRejection) {
+        const workerTargets: Array<{ baseUrl: string; token?: string; devIndex?: number; requiresAuth?: boolean }> = [];
+        const path2Base = normalizeWorkerHttpBase(cfg.relay.path2Url);
+        const rCfg = relayServerConfigRef.current;
+        const devList = rCfg.devWorkers && rCfg.devWorkers.length > 0
+          ? rCfg.devWorkers
+          : rCfg.devWorkerConfigured && rCfg.devWorkerWsUrl
+            ? [{ index: 0, wsUrl: rCfg.devWorkerWsUrl, requiresAuth: rCfg.devWorkerRequiresAuth }]
+            : [];
+
+        if (cfg.relay.preferredPath === 'path2' && path2Base) {
+          workerTargets.push({ baseUrl: path2Base, token: cfg.relay.path2Token.trim() });
+        }
+        for (const dw of devList) {
+          const base = normalizeWorkerHttpBase(dw.wsUrl);
+          if (base) {
+            workerTargets.push({ baseUrl: base, devIndex: dw.index, requiresAuth: dw.requiresAuth });
+          }
+        }
+        if (cfg.relay.preferredPath !== 'path2' && path2Base) {
+          workerTargets.push({ baseUrl: path2Base, token: cfg.relay.path2Token.trim() });
+        }
+
+        for (const wt of workerTargets) {
+          try {
+            let bearer = wt.token || '';
+            if (!bearer && wt.requiresAuth && typeof wt.devIndex === 'number') {
+              const tRes = await fetchWithTimeout(
+                '/api/relay/dev-ticket',
+                {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ index: wt.devIndex }),
+                },
+                5_000,
+              );
+              if (tRes.ok) {
+                const tJson = (await tRes.json()) as { ticket?: string };
+                bearer = tJson.ticket ?? '';
+              }
+            }
+            const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+            if (bearer) headers.Authorization = `Bearer ${bearer}`;
+            const wRes = await fetchWithTimeout(
+              `${wt.baseUrl}/metadata`,
+              { method: 'POST', headers, body: payloadJson },
+              8_000,
+            );
+            const ct = (wRes.headers.get('content-type') || '').toLowerCase();
+            if (ct.includes('application/json')) {
+              const wData = (await wRes.json()) as { ok?: boolean; error?: string };
+              if (wData.ok) {
+                addLog('success', `Judul lagu terkirim lewat Worker: ${formatted}`);
+                showToast('Judul lagu diperbarui');
+                return;
+              }
+              if (wData.error) lastErrMsg = wData.error;
+            }
+          } catch {
+            // lanjut target berikutnya
+          }
+        }
+      }
+
+      const finalMsg = lastErrMsg || 'Gagal menghubungi server untuk memperbarui judul lagu.';
+      addLog('warn', finalMsg);
+      showToast('Judul lagu gagal diperbarui di server');
     },
     [addLog, showToast],
   );
@@ -852,6 +943,7 @@ export default function App() {
           if (st.bytesSent !== undefined) setBytesSent(st.bytesSent);
           if (st.latencyMs !== undefined) setLatencyMs(st.latencyMs);
           if (st.error !== undefined) setConnectionError(st.error);
+          if (st.healthWarning !== undefined) setStreamHealthWarning(st.healthWarning);
           if (st.slotInfo !== undefined) setActiveSlotInfo(st.slotInfo);
         },
         onRecordProgress: (b) => setRecBytes(b),
@@ -1040,6 +1132,7 @@ export default function App() {
         reconnectAttemptsRef.current = 0;
       }
       setConnectionError(null);
+      setStreamHealthWarning(null);
 
       if (!navigator.onLine) {
         const msg = 'Perangkat sedang offline. Sambungkan internet untuk mulai siaran (rekaman lokal tetap bisa digunakan).';
@@ -1086,15 +1179,15 @@ export default function App() {
         if (cfg.recording.autoStartOnConnect && !isRecordingRef.current) {
           void startRecordNow();
         }
-        if (srv.type !== 'whip' && currentRawSongRef.current.trim()) {
+        const pendingTitle = currentRawSongRef.current.trim() || quickSongDraftRef.current.trim();
+        if (srv.type !== 'whip' && pendingTitle) {
           if (initialSongSyncTimerRef.current !== null) {
             clearTimeout(initialSongSyncTimerRef.current);
           }
-          const queuedTitle = currentRawSongRef.current.trim();
           initialSongSyncTimerRef.current = window.setTimeout(() => {
             initialSongSyncTimerRef.current = null;
             if (connectionStateRef.current === 'live') {
-              void sendSongImmediate(queuedTitle);
+              void sendSongImmediate(pendingTitle);
             }
           }, 1500);
         }
@@ -1137,6 +1230,7 @@ export default function App() {
       setStreamElapsedSec(0);
       setListeners(null);
       setLatencyMs(null);
+      setStreamHealthWarning(null);
       if (!automated) {
         broadcastSignalArmedRef.current = false;
         engineRef.current?.resetSignalCounters();
@@ -2425,6 +2519,10 @@ export default function App() {
       soundboardPads={soundboardPads}
       playingPadIds={playingPadIds}
       onTriggerSoundboardPad={(padId) => void handleTriggerSoundboardPad(padId)}
+      healthWarning={streamHealthWarning}
+      onDraftSongChange={(draft) => {
+        quickSongDraftRef.current = draft;
+      }}
     />
   );
 
