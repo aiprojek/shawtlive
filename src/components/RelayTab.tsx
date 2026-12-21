@@ -220,8 +220,6 @@ export function RelayTab({
   const minBr = path1Bitrates[0] ?? 32;
   const maxBr = path1Bitrates[path1Bitrates.length - 1] ?? 64;
 
-  const devWorkers = serverConfig.devWorkers ?? [];
-  const devWorkerCount = devWorkers.length > 0 ? devWorkers.length : serverConfig.devWorkerConfigured ? 1 : 0;
   const isPath1Unavailable = !serverConfig.devWorkerConfigured && serverConfig.builtinRelayAvailable === false;
 
   const path1Slots = isPath1Unavailable
@@ -229,9 +227,7 @@ export function RelayTab({
     : probe1?.ok && probe1.max
       ? `${probe1.active ?? 0}/${probe1.max} slot`
       : activeSlotInfo
-        ? serverConfig.builtInRelay.max > activeSlotInfo.max
-          ? `${activeSlotInfo.active}/${activeSlotInfo.max} (total ${serverConfig.builtInRelay.max} slot)`
-          : `${activeSlotInfo.active}/${activeSlotInfo.max} slot`
+        ? `${activeSlotInfo.active}/${Math.max(activeSlotInfo.max, serverConfig.builtInRelay.max)} slot`
         : serverConfig.builtInRelay.max > 0
           ? `${serverConfig.builtInRelay.active}/${serverConfig.builtInRelay.max} slot`
         : probing === 'path1'
@@ -298,9 +294,7 @@ export function RelayTab({
                     {isPath1Unavailable
                       ? 'Mode Statis'
                       : serverConfig.devWorkerConfigured
-                        ? devWorkerCount > 1
-                          ? `Jalur Resmi (${devWorkerCount} Worker)`
-                          : 'Jalur Resmi'
+                        ? 'Jalur Bersama'
                         : 'Server Utama'}
                   </span>
                   <span aria-hidden="true" className="text-[#6F7682]">·</span>
@@ -321,13 +315,6 @@ export function RelayTab({
                     </>
                   )}
                 </div>
-                {serverConfig.devWorkerConfigured && (
-                  <p className="mt-1.5 text-[11px] text-[#8B92A0] leading-snug">
-                    {devWorkerCount > 1
-                      ? 'Dilengkapi Worker bawaan cadangan otomatis saat Worker utama penuh atau tidak merespons. Batas slot paket gratis dihitung per instance server edge.'
-                      : 'Batas slot pada Cloudflare paket gratis dihitung per instance server edge, bukan total global yang ketat.'}
-                  </p>
-                )}
               </div>
             </button>
 
@@ -346,38 +333,10 @@ export function RelayTab({
             </button>
           </div>
 
-          {devWorkers.length > 1 && (
-            <div className="mt-3 space-y-1.5 rounded-xl border border-white/[0.06] bg-[#0F1114] px-3 py-2.5">
-              {devWorkers.map((w) => {
-                const res = probe1?.workers?.find((item) => item.index === w.index);
-                return (
-                  <div
-                    key={w.index}
-                    className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
-                  >
-                    <span className="text-[#D1D5DB] truncate">
-                      {w.index + 1}. {w.label}
-                    </span>
-                    <span
-                      title={!res?.ok ? res?.error : undefined}
-                      className={`font-mono-num ${
-                        !res
-                          ? 'text-[#8B92A0]'
-                          : res.ok
-                            ? 'text-[#4ADE80]'
-                            : 'text-[#FCA5A5]'
-                      }`}
-                    >
-                      {!res
-                        ? 'Siap (belum diuji)'
-                        : res.ok
-                          ? `${res.active ?? 0}/${res.max ?? 20} slot · ${res.latencyMs ?? 0} ms`
-                          : 'Tidak merespons'}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
+          {!isPath1Unavailable && (
+            <p className="mt-3 text-[11px] text-[#8B92A0] leading-snug">
+              Ketuk <span className="text-[#D1D5DB] font-medium">Uji</span> untuk memeriksa koneksi dan ketersediaan slot jalur ini sebelum mulai siaran.
+            </p>
           )}
 
           {probe1 && !probe1.ok && (
