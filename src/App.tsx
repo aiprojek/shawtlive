@@ -1449,14 +1449,25 @@ export default function App() {
     };
   }, [armed, clearReconnect, config.misc.wakeLockEnabled, connectionState, isRecording]);
 
-  // Listener statistics polling
+  // Listener statistics polling (via Worker TCP socket when live, falling back to /api/stats)
   useEffect(() => {
     if (connectionState !== 'live' || !config.stream.fetchListenerStats || !activeServer || activeServer.type === 'whip') {
       setListeners(null);
       return;
     }
+    let cancelled = false;
     const poll = async () => {
       try {
+        if (!activeServer.customStatsUrl.trim() && engineRef.current?.canFetchStatsOverWs()) {
+          const wsRes = await engineRef.current.fetchListenerStats({
+            customStatsMount: activeServer.customStatsMount,
+          });
+          if (cancelled) return;
+          if (wsRes.ok && typeof wsRes.listeners === 'number') {
+            setListeners(wsRes.listeners);
+            return;
+          }
+        }
         const res = await fetchWithTimeout(
           '/api/stats',
           {
@@ -1477,6 +1488,7 @@ export default function App() {
           },
           6_000,
         );
+        if (cancelled) return;
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         if (res.ok && ct.includes('application/json')) {
           const data = (await res.json()) as { listeners: number | null };
@@ -1489,6 +1501,7 @@ export default function App() {
     const initial = window.setTimeout(poll, 2500);
     const interval = window.setInterval(poll, Math.max(5, config.stream.statsIntervalSec) * 1000);
     return () => {
+      cancelled = true;
       clearTimeout(initial);
       clearInterval(interval);
     };

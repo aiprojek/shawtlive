@@ -645,7 +645,16 @@ function inspectWorkerMetadataResponse(protocol, status, bodyText) {
   return { ok: true, fatal: false };
 }
 
-async function sendHttpMetadataOverSocket({ hostname, hostHeader, port, tls, pathAndQuery, extraHeaders }) {
+async function sendHttpMetadataOverSocket({
+  hostname,
+  hostHeader,
+  port,
+  tls,
+  pathAndQuery,
+  extraHeaders,
+  maxBytes = 24 * 1024,
+  breakAfterHeaderBytes = 2048,
+}) {
   const socket = connect(
     { hostname, port },
     { secureTransport: tls ? 'on' : 'off', allowHalfOpen: false },
@@ -669,13 +678,15 @@ async function sendHttpMetadataOverSocket({ hostname, hostHeader, port, tls, pat
 
     let raw = '';
     const deadline = Date.now() + 6000;
-    while (raw.length < 24 * 1024) {
+    while (raw.length < maxBytes) {
       const rem = deadline - Date.now();
       if (rem <= 0) break;
       const { value, done } = await readWithTimeout(r, rem);
       if (value && value.byteLength > 0) {
         raw += dec.decode(value, { stream: !done });
-        if (raw.includes('\r\n\r\n') && raw.length >= 2048) break;
+        if (breakAfterHeaderBytes > 0 && raw.includes('\r\n\r\n') && raw.length >= breakAfterHeaderBytes) {
+          break;
+        }
       }
       if (done) break;
     }
@@ -694,6 +705,99 @@ async function sendHttpMetadataOverSocket({ hostname, hostHeader, port, tls, pat
     try { w.releaseLock(); } catch {}
     try { await socket.close(); } catch {}
   }
+}
+
+function normalizeWorkerMount(mountpoint) {
+  const raw = clean(mountpoint || '/stream', 128).replace(/\s+/g, '');
+  if (!raw) return '/stream';
+  return raw.startsWith('/') ? raw : `/${raw}`;
+}
+
+function parseWorkerListenerCount(protocol, text, mountpoint) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('{')) {
+    try {
+      const data = JSON.parse(trimmed);
+      if (data.listeners && typeof data.listeners.current === 'number') return data.listeners.current;
+      if (typeof data.listeners === 'number') return data.listeners;
+      if (typeof data.currentlisteners === 'number') return data.currentlisteners;
+      if (data.icestats?.source) {
+        const sources = Array.isArray(data.icestats.source) ? data.icestats.source : [data.icestats.source];
+        const target = normalizeWorkerMount(mountpoint);
+        const match = sources.find((s) => String(s?.listenurl ?? '').endsWith(target));
+        const picked = match ?? (sources.length === 1 ? sources[0] : undefined);
+        if (picked && typeof picked.listeners === 'number') return picked.listeners;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+  if (protocol === 'shoutcast1' || protocol === 'shoutcast2') {
+    const xmlMatch = trimmed.match(/<CURRENTLISTENERS>(\d+)<\/CURRENTLISTENERS>/i);
+    if (xmlMatch) return Number.parseInt(xmlMatch[1], 10);
+    const bodyMatch = trimmed.match(/<body[^>]*>([^<]+)<\/body>/i);
+    const csv = (bodyMatch ? bodyMatch[1] : trimmed).split(',');
+    if (csv.length >= 2 && /^\d+$/.test(csv[0].trim())) {
+      return Number.parseInt(csv[0].trim(), 10);
+    }
+    return null;
+  }
+  if (/^\d+$/.test(trimmed)) return Number.parseInt(trimmed, 10);
+  return null;
+}
+
+async function fetchListenerStatsOverSocket(params) {
+  const protocol = params?.protocol;
+  if (!['icecast', 'radioco', 'shoutcast1', 'shoutcast2'].includes(protocol)) {
+    return { ok: false, listeners: null };
+  }
+  if (isBlockedTarget(params.host)) {
+    return { ok: false, listeners: null };
+  }
+  const port = Number(params.port);
+  if (!isValidPublicPort(port)) {
+    return { ok: false, listeners: null };
+  }
+  const tls = Boolean(params.tls);
+  const rawHostname = String(params.host || '').trim().replace(/^\[|\]$/g, '');
+  const safeHost = formatHostForUrl(params.host);
+  const hostHeader = port === (tls ? 443 : 80) ? safeHost : `${safeHost}:${port}`;
+  const mount = normalizeWorkerMount(params.customStatsMount || params.mountpoint);
+  const rawSid = Number(params.shoutcastSid ?? 1);
+  const sid = Number.isInteger(rawSid) && rawSid >= 1 ? rawSid : 1;
+
+  const paths =
+    protocol === 'icecast' || protocol === 'radioco'
+      ? ['/status-json.xsl']
+      : protocol === 'shoutcast1'
+        ? ['/7.html', '/stats?sid=1&json=1']
+        : [`/stats?sid=${sid}&json=1`, '/7.html'];
+
+  for (const pathAndQuery of paths) {
+    try {
+      const sockRes = await sendHttpMetadataOverSocket({
+        hostname: rawHostname,
+        hostHeader,
+        port,
+        tls,
+        pathAndQuery,
+        extraHeaders: { 'User-Agent': 'Mozilla/5.0 (ShawtLive; BUTT-compatible)' },
+        maxBytes: 96 * 1024,
+        breakAfterHeaderBytes: 0,
+      });
+      if (sockRes.status >= 200 && sockRes.status < 300) {
+        const listeners = parseWorkerListenerCount(protocol, sockRes.text, mount);
+        if (typeof listeners === 'number') {
+          return { ok: true, listeners };
+        }
+      }
+    } catch {
+      // try next stats endpoint candidate
+    }
+  }
+  return { ok: false, listeners: null };
 }
 
 async function sendMetadataToUpstream(params, { preferSocket = false } = {}) {
@@ -1303,6 +1407,35 @@ async function handleWebSocket(request, env, ctx) {
           });
         if (ctx?.waitUntil) ctx.waitUntil(metaTask);
         else void metaTask;
+        return;
+      }
+      if (msg.type === 'stats') {
+        const reqId = typeof msg.id === 'string' ? msg.id.slice(0, 64) : undefined;
+        if (!ready || !activeConnectCfg) {
+          sendJson({ type: 'stats_result', id: reqId, ok: false, listeners: null });
+          return;
+        }
+        const cfgSnapshot = activeConnectCfg;
+        const customStatsMount =
+          typeof msg.customStatsMount === 'string' ? clean(msg.customStatsMount, 128) : '';
+        const statsTask = fetchListenerStatsOverSocket({ ...cfgSnapshot, customStatsMount })
+          .then((res) => {
+            if (!released) {
+              sendJson({
+                type: 'stats_result',
+                id: reqId,
+                ok: Boolean(res.ok),
+                listeners: typeof res.listeners === 'number' ? res.listeners : null,
+              });
+            }
+          })
+          .catch(() => {
+            if (!released) {
+              sendJson({ type: 'stats_result', id: reqId, ok: false, listeners: null });
+            }
+          });
+        if (ctx?.waitUntil) ctx.waitUntil(statsTask);
+        else void statsTask;
         return;
       }
       if (msg.type === 'connect' && !connecting && !tcpSocket && !released) {

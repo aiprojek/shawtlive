@@ -765,32 +765,50 @@ async function startServer() {
       const tlsEnabled = Boolean(req.body?.tls);
       const scheme = tlsEnabled ? 'https' : 'http';
 
-      let targetUrl = customUrl;
-      if (!targetUrl) {
+      let candidateUrls = customUrl ? [customUrl] : [];
+      if (candidateUrls.length === 0) {
         const resolved = await resolvePublicHost(req.body?.host);
         const port = sanitizePort(req.body?.port);
         const formattedHost = formatHostForUrl(resolved.hostname);
         if (protocol === 'icecast' || protocol === 'radioco') {
-          targetUrl = `${scheme}://${formattedHost}:${port}/status-json.xsl`;
+          candidateUrls = [`${scheme}://${formattedHost}:${port}/status-json.xsl`];
         } else {
           const rawSid = Number(req.body?.shoutcastSid ?? 1);
           const sid = Number.isInteger(rawSid) && rawSid >= 1 ? rawSid : 1;
-          targetUrl = `${scheme}://${formattedHost}:${port}/stats?sid=${sid}&json=1`;
+          candidateUrls =
+            protocol === 'shoutcast1'
+              ? [
+                  `${scheme}://${formattedHost}:${port}/7.html`,
+                  `${scheme}://${formattedHost}:${port}/stats?sid=1&json=1`,
+                ]
+              : [
+                  `${scheme}://${formattedHost}:${port}/stats?sid=${sid}&json=1`,
+                  `${scheme}://${formattedHost}:${port}/7.html`,
+                ];
         }
       }
 
-      const result = await safeHttpRequest(targetUrl, {
-        timeoutMs: 4500,
-        maxBytes: 128 * 1024,
-        rejectUnauthorized: req.body?.rejectUnauthorized ?? true,
-        ca: sanitizeCustomCa(req.body?.customCa),
-      });
-      if (result.status >= 200 && result.status < 300) {
-        const listeners = parseListenerCount(protocol, result.text, mount);
-        res.json({ ok: true, listeners });
-      } else {
-        res.json({ ok: true, listeners: null });
+      for (const targetUrl of candidateUrls) {
+        try {
+          const result = await safeHttpRequest(targetUrl, {
+            timeoutMs: 4500,
+            maxBytes: 128 * 1024,
+            headers: { 'User-Agent': 'Mozilla/5.0 (ShawtLive; BUTT-compatible)' },
+            rejectUnauthorized: req.body?.rejectUnauthorized ?? true,
+            ca: sanitizeCustomCa(req.body?.customCa),
+          });
+          if (result.status >= 200 && result.status < 300) {
+            const listeners = parseListenerCount(protocol, result.text, mount);
+            if (typeof listeners === 'number') {
+              res.json({ ok: true, listeners });
+              return;
+            }
+          }
+        } catch {
+          // try next candidate URL
+        }
       }
+      res.json({ ok: true, listeners: null });
     } catch {
       // BUTT 1.45.0: jangan tampilkan 0 jika server tidak menyediakan statistik
       res.json({ ok: true, listeners: null });

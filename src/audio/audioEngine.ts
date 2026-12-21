@@ -233,12 +233,17 @@ export class ShawtAudioEngine {
   private lastHealthWarning: string | null = null;
   private activeRelayHost = '';
   private activeIsCloudflareWorker = false;
+  private workerStatsUnsupported = false;
   private droppedBatchCount = 0;
   private lastDropWarnTs = 0;
   private metadataSeq = 0;
   private pendingMetadataResolvers = new Map<
     string,
     { timer: number; resolve: (res: { ok: boolean; status?: number; error?: string }) => void }
+  >();
+  private pendingStatsResolvers = new Map<
+    string,
+    { timer: number; resolve: (res: { ok: boolean; unsupported?: boolean; listeners: number | null }) => void }
   >();
 
   // Talkover / Auto-Ducking / PTT / Soundboard
@@ -1796,6 +1801,23 @@ export class ShawtAudioEngine {
           return;
         }
 
+        if (msg.type === 'stats_result') {
+          const reqId = typeof msg.id === 'string' ? msg.id : '';
+          if (!reqId || !this.pendingStatsResolvers.has(reqId)) {
+            return;
+          }
+          const pending = this.pendingStatsResolvers.get(reqId);
+          this.pendingStatsResolvers.delete(reqId);
+          if (pending) {
+            clearTimeout(pending.timer);
+            pending.resolve({
+              ok: Boolean(msg.ok),
+              listeners: typeof msg.listeners === 'number' ? msg.listeners : null,
+            });
+          }
+          return;
+        }
+
         if (msg.type === 'pong') {
           if (!this.isStreaming) return;
           const rtt = typeof msg.ts === 'number' ? Math.max(0, Date.now() - msg.ts) : null;
@@ -2069,9 +2091,57 @@ export class ShawtAudioEngine {
     });
   }
 
+  canFetchStatsOverWs(): boolean {
+    return Boolean(
+      this.isStreaming &&
+        this.activeIsCloudflareWorker &&
+        !this.workerStatsUnsupported &&
+        this.ws &&
+        this.ws.readyState === WebSocket.OPEN,
+    );
+  }
+
+  fetchListenerStats(opts?: {
+    customStatsMount?: string;
+  }): Promise<{ ok: boolean; unsupported?: boolean; listeners: number | null }> {
+    const ws = this.ws;
+    if (
+      !this.isStreaming ||
+      !this.activeIsCloudflareWorker ||
+      this.workerStatsUnsupported ||
+      !ws ||
+      ws.readyState !== WebSocket.OPEN
+    ) {
+      return Promise.resolve({ ok: false, unsupported: true, listeners: null });
+    }
+    const id = `s${++this.metadataSeq}`;
+    return new Promise((resolve) => {
+      const timer = window.setTimeout(() => {
+        this.pendingStatsResolvers.delete(id);
+        this.workerStatsUnsupported = true;
+        resolve({ ok: false, unsupported: true, listeners: null });
+      }, 4_500);
+      this.pendingStatsResolvers.set(id, { timer, resolve });
+      try {
+        ws.send(
+          JSON.stringify({
+            type: 'stats',
+            id,
+            customStatsMount: opts?.customStatsMount?.trim() || '',
+          }),
+        );
+      } catch {
+        clearTimeout(timer);
+        this.pendingStatsResolvers.delete(id);
+        resolve({ ok: false, unsupported: true, listeners: null });
+      }
+    });
+  }
+
   private teardownStreamTransport(): void {
     this.isStreaming = false;
     this.activeIsCloudflareWorker = false;
+    this.workerStatsUnsupported = false;
     this.activeRelayHost = '';
     this.silenceHealthWarning = null;
     this.transportHealthWarning = null;
@@ -2097,6 +2167,13 @@ export class ShawtAudioEngine {
         });
       }
       this.pendingMetadataResolvers.clear();
+    }
+    if (this.pendingStatsResolvers.size > 0) {
+      for (const [, pending] of this.pendingStatsResolvers) {
+        clearTimeout(pending.timer);
+        pending.resolve({ ok: false, unsupported: true, listeners: null });
+      }
+      this.pendingStatsResolvers.clear();
     }
     this.streamWorklet?.port.postMessage({
       type: 'config',

@@ -242,7 +242,7 @@ export function LandingPage({ onOpenApp }: { onOpenApp: () => void }) {
           className="scroll-mt-20 border-y border-white/[0.07] bg-[#0E1013]"
         >
           <div className="mx-auto max-w-7xl px-4 sm:px-6 py-16 lg:py-24 space-y-8">
-            <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6">
+            <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-6 min-w-0">
               <div className="space-y-2 max-w-2xl">
                 <h2 className="font-display text-2xl sm:text-3xl font-bold tracking-tight text-[#F9FAFB] text-balance">
                   Tangkapan antarmuka langsung dari aplikasi
@@ -255,7 +255,7 @@ export function LandingPage({ onOpenApp }: { onOpenApp: () => void }) {
               <div
                 role="tablist"
                 aria-label="Pilih tampilan antarmuka ShawtLive"
-                className="flex flex-wrap items-center gap-1 rounded-xl border border-white/[0.08] bg-[#131518] p-1 self-start lg:self-auto"
+                className="flex w-full max-w-full lg:w-auto flex-nowrap items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden rounded-xl border border-white/[0.08] bg-[#131518] p-1"
               >
                 {showcaseTabs.map((tab) => {
                   const active = showcase === tab.id;

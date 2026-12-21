@@ -90,7 +90,7 @@ export const RELEASE_NOTES: readonly ReleaseNote[] = [
       },
       {
         kind: 'Baru',
-        text: 'Dukungan penuh PWA yang bisa diinstal dan dibuka offline, tombol cek pembaruan manual dengan banner aman tanpa memutus siaran, keepalive latar belakang senyap agar siaran tetap berjalan saat diminimalkan, dukungan kontroler MIDI, pintasan keyboard, perlindungan tab ganda, serta tipografi IBM Plex Sans & Plus Jakarta Sans.',
+        text: 'Dukungan penuh PWA yang bisa diinstal dan dibuka offline, tombol cek pembaruan manual dengan banner aman tanpa memutus siaran, keepalive latar belakang senyap agar siaran tetap berjalan saat diminimalkan, dukungan kontroler MIDI, pintasan keyboard, perlindungan tab ganda, serta tipografi Plus Jakarta Sans & IBM Plex Mono.',
       },
       {
         kind: 'Keamanan',

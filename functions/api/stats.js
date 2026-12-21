@@ -32,8 +32,8 @@ export async function onRequestPost({ request, env }) {
     const mount = customMount || normalizeMountpoint(body.mountpoint);
     const scheme = body.tls ? 'https' : 'http';
 
-    let targetUrl = customUrl;
-    if (!targetUrl) {
+    let candidateUrls = customUrl ? [customUrl] : [];
+    if (candidateUrls.length === 0) {
       if (isBlockedTarget(body.host)) {
         return jsonResponse({ ok: true, listeners: null });
       }
@@ -43,20 +43,39 @@ export async function onRequestPost({ request, env }) {
       }
       const formattedHost = formatHostForUrl(body.host);
       if (protocol === 'icecast' || protocol === 'radioco') {
-        targetUrl = `${scheme}://${formattedHost}:${port}/status-json.xsl`;
+        candidateUrls = [`${scheme}://${formattedHost}:${port}/status-json.xsl`];
       } else {
         const rawSid = Number(body.shoutcastSid ?? 1);
         const sid = Number.isInteger(rawSid) && rawSid >= 1 ? rawSid : 1;
-        targetUrl = `${scheme}://${formattedHost}:${port}/stats?sid=${sid}&json=1`;
+        candidateUrls =
+          protocol === 'shoutcast1'
+            ? [
+                `${scheme}://${formattedHost}:${port}/7.html`,
+                `${scheme}://${formattedHost}:${port}/stats?sid=1&json=1`,
+              ]
+            : [
+                `${scheme}://${formattedHost}:${port}/stats?sid=${sid}&json=1`,
+                `${scheme}://${formattedHost}:${port}/7.html`,
+              ];
       }
     }
 
-    const result = await fetchTextLimited(targetUrl, {
-      timeoutMs: 4500,
-      maxBytes: 128 * 1024,
-    });
-    if (result.status >= 200 && result.status < 300) {
-      return jsonResponse({ ok: true, listeners: parseListenerCount(protocol, result.text, mount) });
+    for (const targetUrl of candidateUrls) {
+      try {
+        const result = await fetchTextLimited(targetUrl, {
+          timeoutMs: 4500,
+          maxBytes: 128 * 1024,
+          headers: { 'User-Agent': 'Mozilla/5.0 (ShawtLive; BUTT-compatible)' },
+        });
+        if (result.status >= 200 && result.status < 300) {
+          const listeners = parseListenerCount(protocol, result.text, mount);
+          if (typeof listeners === 'number') {
+            return jsonResponse({ ok: true, listeners });
+          }
+        }
+      } catch {
+        // try next candidate URL
+      }
     }
     return jsonResponse({ ok: true, listeners: null });
   } catch {

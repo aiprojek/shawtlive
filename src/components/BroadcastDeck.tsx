@@ -262,10 +262,24 @@ export function BroadcastDeck({
                 <span>{latencyMs} ms</span>
               </>
             )}
-            {listeners !== null && (
+            {(listeners !== null ||
+              (config.stream.fetchListenerStats && activeServer && activeServer.type !== 'whip')) && (
               <>
                 <span aria-hidden="true">·</span>
-                <span>{listeners} pendengar</span>
+                {listeners !== null ? (
+                  <span className="text-[#E5E7EB]">{listeners} pendengar</span>
+                ) : (
+                  <span
+                    className="text-[#6F7682]"
+                    title={
+                      isLive
+                        ? 'Menunggu atau server belum mengembalikan statistik pendengar'
+                        : 'Jumlah pendengar aktif tampil saat On Air'
+                    }
+                  >
+                    Pendengar: —
+                  </span>
+                )}
               </>
             )}
           </div>
