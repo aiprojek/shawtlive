@@ -7,9 +7,9 @@ export const APP_DESCRIPTION =
  * Selaraskan nilai ini dengan field "version" di package.json dan README.md setiap kali merilis versi baru.
  * Mengikuti Semantic Versioning 2.0.0 (lihat bagian Standar Pemversian di README.md).
  */
-export const APP_VERSION = '1.0.3';
-export const APP_RELEASE_DATE = '20 Desember 2026';
-export const WORKER_COMPAT_VERSION = '1.3';
+export const APP_VERSION = '1.0.4';
+export const APP_RELEASE_DATE = '21 Desember 2026';
+export const WORKER_COMPAT_VERSION = '1.4';
 
 export interface ProjectLink {
   label: string;
@@ -70,6 +70,26 @@ export interface ReleaseNote {
 }
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
+  {
+    version: '1.0.4',
+    date: '21 Des 2026',
+    title: 'Perbaikan Aliran Audio Cloudflare Worker & Deteksi Versi Worker',
+    workerUpdated: true,
+    items: [
+      {
+        kind: 'Perbaikan',
+        text: 'Memperbaiki antrean penulisan soket TCP di Cloudflare Worker (writeChain + ctx.waitUntil), pembacaan kontinu socket.readable, serta mencegah jeda 10 detik saat handshake SHOUTcast pasca-OK2.',
+      },
+      {
+        kind: 'Baru',
+        text: 'Worker kini melaporkan versi aktif (v1.4) di /health, sesi siaran, dan tombol Uji jalur sehingga langsung terlihat apakah Worker yang dipakai sudah terbaru atau masih versi lama.',
+      },
+      {
+        kind: 'Perbaikan',
+        text: 'Log siaran dan peringatan antarmuka kini menampilkan alamat host Worker aktif, versi Worker, serta rincian hambatan TCP bila data audio tertahan.',
+      },
+    ],
+  },
   {
     version: '1.0.3',
     date: '20 Des 2026',

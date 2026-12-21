@@ -228,6 +228,8 @@ export class ShawtAudioEngine {
   private transportHealthWarning: string | null = null;
   private lastHealthWarning: string | null = null;
   private activeIsCloudflareWorker = false;
+  private activeRelayHost = '';
+  private activeWorkerVersion: string | null = null;
   private droppedBatchCount = 0;
   private lastDropWarnTs = 0;
   private metadataSeq = 0;
@@ -1618,8 +1620,18 @@ export class ShawtAudioEngine {
         if (msg.type === 'connected') {
           clearTimeout(connectTimeout);
           settled = true;
+          let relayHost = '';
+          try {
+            relayHost = new URL(wsUrl).host;
+          } catch {
+            relayHost = wsUrl;
+          }
+          const workerVer =
+            typeof msg.workerVersion === 'string' && msg.workerVersion.trim() ? msg.workerVersion.trim() : null;
           this.activeStreamEngine = eff.engine;
           this.activeIsCloudflareWorker = isCloudflareWorker;
+          this.activeRelayHost = relayHost;
+          this.activeWorkerVersion = workerVer;
           this.configuredBufferSize = audio.bufferSize;
           this.streamConnectedTs = Date.now();
           this.streamSilentSince = 0;
@@ -1638,10 +1650,18 @@ export class ShawtAudioEngine {
           this.isStreaming = true;
           const active = Number(msg.active ?? 0);
           const max = Number(msg.max ?? 0);
+          const relayDetail = isCloudflareWorker
+            ? ` · ${workerVer ? `Worker v${workerVer}` : 'Worker versi lama (< 1.4)'}${relayHost ? ` @ ${relayHost}` : ''}`
+            : '';
           this.callbacks.onLog(
             'success',
-            `On Air melalui ${pathLabel} (${eff.codec.toUpperCase()} ${eff.bitrate} kbps · ${(eff.sampleRate / 1000).toFixed(1)} kHz · ${eff.channels === 1 ? 'Mono' : 'Stereo'}).`,
+            `On Air melalui ${pathLabel} (${eff.codec.toUpperCase()} ${eff.bitrate} kbps · ${(eff.sampleRate / 1000).toFixed(1)} kHz · ${eff.channels === 1 ? 'Mono' : 'Stereo'}${relayDetail}).`,
           );
+          if (isCloudflareWorker && !workerVer) {
+            const oldWarn = `Worker aktif di ${relayHost || pathLabel} masih versi lama (< 1.4). Salin kode Worker terbaru dari tab Koneksi → Jalur lalu klik Deploy di Cloudflare.`;
+            this.callbacks.onLog('warn', oldWarn);
+            this.setTransportHealthWarning(oldWarn);
+          }
           this.callbacks.onStreamState({
             status: 'live',
             activePath: pathChoice,
@@ -1649,7 +1669,7 @@ export class ShawtAudioEngine {
             bytesSent: 0,
             latencyMs: null,
             error: null,
-            healthWarning: null,
+            healthWarning: isCloudflareWorker && !workerVer ? this.transportHealthWarning : null,
             slotInfo: max > 0 ? { active, max } : null,
           });
           const sendPing = () => {
@@ -1719,15 +1739,22 @@ export class ShawtAudioEngine {
         if (msg.type === 'pong') {
           if (!this.isStreaming) return;
           const rtt = typeof msg.ts === 'number' ? Math.max(0, Date.now() - msg.ts) : null;
+          const pongVer =
+            typeof msg.workerVersion === 'string' && msg.workerVersion.trim() ? msg.workerVersion.trim() : null;
+          if (pongVer) this.activeWorkerVersion = pongVer;
+          const workerVer = this.activeWorkerVersion;
           const hasServerBytes = typeof msg.bytesSent === 'number';
           const serverBytes = hasServerBytes ? (msg.bytesSent as number) : this.bytesSent;
           const workerDrops = typeof msg.droppedFrames === 'number' ? msg.droppedFrames : 0;
+          const workerFramesIn = typeof msg.binaryFramesIn === 'number' ? msg.binaryFramesIn : null;
+          const workerPendingBytes = typeof msg.pendingBytes === 'number' ? msg.pendingBytes : 0;
+          const workerWriteErrors = typeof msg.writeErrors === 'number' ? msg.writeErrors : 0;
           if (hasServerBytes && serverBytes > 0) {
             if (!this.streamUpstreamConfirmed) {
               this.streamUpstreamConfirmed = true;
               this.callbacks.onLog(
                 'info',
-                `Relay terkonfirmasi meneruskan data audio ke server radio (${Math.round(serverBytes / 1024)} KB).`,
+                `Relay${workerVer ? ` v${workerVer}` : ''} terkonfirmasi meneruskan data audio ke server radio (${Math.round(serverBytes / 1024)} KB).`,
               );
             }
             if (this.streamUpstreamWarned) {
@@ -1744,8 +1771,20 @@ export class ShawtAudioEngine {
           const upstreamStalled = hasServerBytes && this.bytesSent > 16384 && serverBytes === 0;
           if (upstreamStalled && !this.streamUpstreamWarned) {
             this.streamUpstreamWarned = true;
-            const msgWarn =
-              'Data audio belum diteruskan ke server radio oleh relay (relay→server: 0 B). Pastikan kode Worker terbaru sudah di-deploy dan cek port/server tujuan.';
+            const relayHostLabel = this.activeRelayHost || pathLabel;
+            const verTag = workerVer ? `v${workerVer} ` : '';
+            let msgWarn: string;
+            if (this.activeIsCloudflareWorker && !workerVer) {
+              msgWarn = `Worker di ${relayHostLabel} masih versi lama (< 1.4) dan belum meneruskan audio ke server (relay→server: 0 B). Pastikan kode Worker terbaru sudah di-deploy di alamat tersebut.`;
+            } else if (workerFramesIn === 0) {
+              msgWarn = `Paket audio browser belum terbaca di Worker ${verTag}(${relayHostLabel}). Cek koneksi WebSocket/proxy.`;
+            } else if (workerWriteErrors > 0) {
+              msgWarn = `Worker ${verTag}gagal menulis ke soket server radio (${workerWriteErrors} error). Cek port source SHOUTcast/Icecast atau firewall server.`;
+            } else if (workerPendingBytes > 0 || workerDrops > 0) {
+              msgWarn = `Data audio tertahan di antrean TCP Worker ${verTag}(tertunda ${Math.round(workerPendingBytes / 1024)} KB, dibuang ${workerDrops}). Server radio belum membaca aliran data pada port tujuan.`;
+            } else {
+              msgWarn = `Data audio belum diteruskan ke server radio oleh Worker ${verTag}(${relayHostLabel}, relay→server: 0 B). Cek port & protokol server tujuan.`;
+            }
             this.callbacks.onLog('warn', msgWarn);
             this.setTransportHealthWarning(msgWarn);
           }
@@ -1980,6 +2019,8 @@ export class ShawtAudioEngine {
   private teardownStreamTransport(): void {
     this.isStreaming = false;
     this.activeIsCloudflareWorker = false;
+    this.activeRelayHost = '';
+    this.activeWorkerVersion = null;
     this.silenceHealthWarning = null;
     this.transportHealthWarning = null;
     this.lastHealthWarning = null;

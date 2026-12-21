@@ -11,6 +11,7 @@ import { connect } from 'cloudflare:sockets';
 const DEFAULT_LOCKED_PROFILE = true;
 const DEFAULT_MAX_CONNECTIONS = 20;
 const DEFAULT_WORKER_LABEL = 'Jalur Utama';
+const WORKER_SCRIPT_VERSION = '1.4';
 
 let activeSessions = 0;
 const activeByIp = new Map();
@@ -966,9 +967,16 @@ async function handleWebSocket(request, env, ctx) {
   let connecting = false;
   let tcpSocket = null;
   let writer = null;
+  let reader = null;
+  let writeChain = Promise.resolve();
   let ready = false;
   let activeConnectCfg = null;
   let bytesSent = 0;
+  let binaryFramesIn = 0;
+  let binaryBytesIn = 0;
+  let writeErrors = 0;
+  let upstreamReadBytes = 0;
+  let upstreamTailSnippet = '';
   let pendingBytes = 0;
   let droppedFrames = 0;
   let stallSince = 0;
@@ -1012,10 +1020,21 @@ async function handleWebSocket(request, env, ctx) {
     connecting = false;
     ready = false;
     activeConnectCfg = null;
-    try { writer?.releaseLock(); } catch {}
-    try { tcpSocket?.close(); } catch {}
+    const r = reader;
+    reader = null;
+    const w = writer;
     writer = null;
+    const sock = tcpSocket;
     tcpSocket = null;
+    if (r) {
+      const cancelTask = r.cancel().catch(() => {}).finally(() => {
+        try { r.releaseLock(); } catch {}
+      });
+      if (ctx?.waitUntil) ctx.waitUntil(cancelTask);
+      else void cancelTask;
+    }
+    try { w?.releaseLock(); } catch {}
+    try { sock?.close(); } catch {}
     try { server.close(code, reason); } catch {}
   };
 
@@ -1036,6 +1055,29 @@ async function handleWebSocket(request, env, ctx) {
 
   const encoder = new TextEncoder();
   const decoder = new TextDecoder();
+
+  async function drainUpstreamReadable(r, initialReadPromise) {
+    let nextRead = initialReadPromise || null;
+    try {
+      while (!released && reader === r) {
+        const res = await (nextRead || r.read());
+        nextRead = null;
+        if (!res || res.done) break;
+        const val = res.value;
+        if (val && val.byteLength > 0) {
+          upstreamReadBytes += val.byteLength;
+          if (upstreamTailSnippet.length < 512) {
+            upstreamTailSnippet += cleanUpstreamText(
+              decoder.decode(val, { stream: true }),
+              512 - upstreamTailSnippet.length,
+            );
+          }
+        }
+      }
+    } catch {
+      // Soket ditutup atau reader dibatalkan saat cleanup
+    }
+  }
 
   async function openUpstream(cfg) {
     if (isBlockedTarget(cfg.host)) {
@@ -1058,6 +1100,7 @@ async function handleWebSocket(request, env, ctx) {
     );
     const w = socket.writable.getWriter();
     const r = socket.readable.getReader();
+    let pendingRead = null;
 
     try {
       if (isShoutcast) {
@@ -1069,26 +1112,42 @@ async function handleWebSocket(request, env, ctx) {
           ? `${user ? `${user}:${pass}` : pass}${sid > 1 ? `:#${sid}` : ''}\r\n`
           : `${pass}\r\n`;
         await w.write(encoder.encode(line));
-        let postOkDeadline = 0;
         const resp = await readHandshakeUntil(
           r,
           decoder,
-          (buf) => {
-            if (!buf.includes('\n')) return false;
-            if (!buf.includes('OK2')) return true;
-            if (/\r\n\r\n|\n\n/.test(buf)) return true;
-            if (/icy-caps:[^\n]*\n/i.test(buf)) {
-              if (!postOkDeadline) postOkDeadline = Date.now() + 250;
-              return Date.now() >= postOkDeadline;
-            }
-            if (!postOkDeadline) postOkDeadline = Date.now() + 300;
-            return Date.now() >= postOkDeadline;
-          },
+          (buf) => buf.includes('\n'),
           10000,
           8192,
         );
         if (!resp.includes('OK2')) {
           throw publicError(`SHOUTcast menolak password: ${cleanUpstreamText(resp) || 'tanpa respons'}`);
+        }
+        if (!/\r\n\r\n|\n\n/.test(resp)) {
+          let extra = '';
+          const drainDeadline = Date.now() + 200;
+          while (extra.length < 2048) {
+            const rem = drainDeadline - Date.now();
+            if (rem <= 0) break;
+            const currentRead = r.read();
+            let timer;
+            const outcome = await Promise.race([
+              currentRead.then((res) => ({ kind: 'data', res })),
+              new Promise((resolve) => {
+                timer = setTimeout(() => resolve({ kind: 'timeout' }), rem);
+              }),
+            ]);
+            if (timer) clearTimeout(timer);
+            if (outcome.kind === 'timeout') {
+              pendingRead = currentRead;
+              break;
+            }
+            const { value, done } = outcome.res;
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              extra += decoder.decode(value, { stream: true });
+              if (/\r\n\r\n|\n\n/.test(extra)) break;
+            }
+          }
         }
         await w.write(encoder.encode(buildShoutcastHeaders(cfg)));
       } else {
@@ -1104,8 +1163,9 @@ async function handleWebSocket(request, env, ctx) {
         const firstLine = cleanUpstreamText(resp.split(/\r?\n/)[0] || '');
         if (!/^HTTP\/1\.\d\s+(100|200)\b/.test(firstLine)) {
           if (method === 'PUT' && /^HTTP\/1\.\d\s+(400|405|501)\b/.test(firstLine)) {
-            r.releaseLock();
-            w.releaseLock();
+            try { await r.cancel(); } catch {}
+            try { r.releaseLock(); } catch {}
+            try { w.releaseLock(); } catch {}
             try { await socket.close(); } catch {}
             return openUpstream({ ...cfg, icecastMethod: 'SOURCE' });
           }
@@ -1116,22 +1176,23 @@ async function handleWebSocket(request, env, ctx) {
         }
       }
     } catch (err) {
+      try { await r.cancel(); } catch {}
       try { r.releaseLock(); } catch {}
       try { w.releaseLock(); } catch {}
       try { await socket.close(); } catch {}
       throw err;
     }
 
-    r.releaseLock();
     // Pantau jika server menutup koneksi di tengah siaran
     socket.closed.then(() => {
       if (!released) {
-        sendJson({ type: 'error', code: 'UPSTREAM_CLOSED', message: 'Server radio memutus koneksi.' });
+        const detail = upstreamTailSnippet ? ` (${upstreamTailSnippet.slice(0, 120)})` : '';
+        sendJson({ type: 'error', code: 'UPSTREAM_CLOSED', message: `Server radio memutus koneksi${detail}.` });
         cleanup(1011, 'Upstream closed');
       }
     }).catch(() => {});
 
-    return { socket, writer: w };
+    return { socket, writer: w, reader: r, pendingRead };
   }
 
   server.addEventListener('message', async (event) => {
@@ -1165,7 +1226,20 @@ async function handleWebSocket(request, env, ctx) {
 
       if (msg.type === 'ping') {
         const activeNow = slot ? (slot.mode === 'local' ? activeSessions : currentActive) : 0;
-        sendJson({ type: 'pong', ts: msg.ts, active: activeNow, max: maxConnections, bytesSent, droppedFrames });
+        sendJson({
+          type: 'pong',
+          ts: msg.ts,
+          workerVersion: WORKER_SCRIPT_VERSION,
+          active: activeNow,
+          max: maxConnections,
+          bytesSent,
+          binaryFramesIn,
+          binaryBytesIn,
+          pendingBytes,
+          droppedFrames,
+          writeErrors,
+          upstreamReadBytes,
+        });
         return;
       }
       if (msg.type === 'disconnect') {
@@ -1307,12 +1381,18 @@ async function handleWebSocket(request, env, ctx) {
         try {
           const opened = await openUpstream(msg);
           if (released) {
+            try { await opened.reader.cancel(); } catch {}
+            try { opened.reader.releaseLock(); } catch {}
             try { opened.writer.releaseLock(); } catch {}
             try { await opened.socket.close(); } catch {}
             return;
           }
           tcpSocket = opened.socket;
           writer = opened.writer;
+          reader = opened.reader;
+          const drainTask = drainUpstreamReadable(reader, opened.pendingRead);
+          if (ctx?.waitUntil) ctx.waitUntil(drainTask);
+          else void drainTask;
           activeConnectCfg = {
             protocol: msg.protocol,
             host: String(msg.host || ''),
@@ -1332,6 +1412,7 @@ async function handleWebSocket(request, env, ctx) {
           overLimitStreak = 0;
           sendJson({
             type: 'connected',
+            workerVersion: WORKER_SCRIPT_VERSION,
             active: slot && slot.mode === 'local' ? activeSessions : currentActive,
             max: maxConnections,
             label: env.WORKER_LABEL || DEFAULT_WORKER_LABEL,
@@ -1354,6 +1435,8 @@ async function handleWebSocket(request, env, ctx) {
     if (ready && writer && (event.data instanceof ArrayBuffer || ArrayBuffer.isView(event.data))) {
       const len = event.data.byteLength;
       if (len === 0) return;
+      binaryFramesIn += 1;
+      binaryBytesIn += len;
       lastActivityAt = Date.now();
       if (len > maxFrameBytes) {
         sendJson({ type: 'error', code: 'FRAME_TOO_LARGE', message: 'Ukuran paket audio melebihi batas aman.' });
@@ -1409,21 +1492,30 @@ async function handleWebSocket(request, env, ctx) {
       pendingBytes += len;
       const chunk =
         event.data instanceof ArrayBuffer
-          ? new Uint8Array(event.data)
-          : new Uint8Array(event.data.buffer.slice(event.data.byteOffset, event.data.byteOffset + event.data.byteLength));
-      writer.write(chunk).then(
-        () => {
+          ? new Uint8Array(event.data).slice()
+          : new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength).slice();
+      const targetWriter = writer;
+      const writeTask = writeChain.then(async () => {
+        if (released || writer !== targetWriter) {
+          pendingBytes = Math.max(0, pendingBytes - len);
+          return;
+        }
+        try {
+          await targetWriter.write(chunk);
           pendingBytes = Math.max(0, pendingBytes - len);
           bytesSent += len;
-        },
-        () => {
+        } catch {
           pendingBytes = Math.max(0, pendingBytes - len);
+          writeErrors += 1;
           if (!released) {
             sendJson({ type: 'error', code: 'WRITE_FAILED', message: 'Gagal mengirim data audio ke server.' });
             cleanup(1011, 'Write failed');
           }
-        },
-      );
+        }
+      });
+      writeChain = writeTask.catch(() => {});
+      if (ctx?.waitUntil) ctx.waitUntil(writeChain);
+      else void writeChain;
     }
   });
 
@@ -1450,6 +1542,7 @@ export default {
         JSON.stringify({
           ok: true,
           service: 'shawtlive-worker',
+          workerVersion: WORKER_SCRIPT_VERSION,
           label: env.WORKER_LABEL || DEFAULT_WORKER_LABEL,
           active: slotStats.active,
           max: policy.maxConnections,

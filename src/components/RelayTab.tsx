@@ -12,6 +12,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import workerJsRaw from '../../cloudflare-worker/worker.js?raw';
+import { WORKER_COMPAT_VERSION } from '../data/appInfo';
 import { DEFAULT_PATH1_POLICY } from '../types/broadcast';
 import type { RelayPathChoice, RelayServerConfig, RelaySettings } from '../types/broadcast';
 import { triggerDownload } from '../utils/config';
@@ -28,6 +29,7 @@ interface DevWorkerProbeItem {
   configuredLabel?: string;
   ok: boolean;
   label?: string;
+  workerVersion?: string;
   active?: number;
   max?: number;
   requiresAuth?: boolean;
@@ -38,7 +40,9 @@ interface DevWorkerProbeItem {
 
 interface ProbeResult {
   ok: boolean;
+  mode?: 'worker' | 'builtin';
   label?: string;
+  workerVersion?: string;
   active?: number;
   max?: number;
   latencyMs?: number;
@@ -48,6 +52,24 @@ interface ProbeResult {
   error?: string;
   workers?: DevWorkerProbeItem[];
   checkedAt: number;
+}
+
+function isWorkerVersionOutdated(version?: string): boolean {
+  if (!version) return true;
+  const parse = (v: string) =>
+    v
+      .trim()
+      .split('.')
+      .map((n) => Number.parseInt(n, 10) || 0);
+  const actual = parse(version);
+  const target = parse(WORKER_COMPAT_VERSION);
+  const len = Math.max(actual.length, target.length);
+  for (let i = 0; i < len; i += 1) {
+    const a = actual[i] ?? 0;
+    const b = target[i] ?? 0;
+    if (a !== b) return a < b;
+  }
+  return false;
 }
 
 /**
@@ -136,6 +158,7 @@ export function RelayTab({
       const d = (await directRes.json()) as {
         ok?: boolean;
         label?: string;
+        workerVersion?: string;
         active?: number;
         max?: number;
         requiresAuth?: boolean;
@@ -151,7 +174,9 @@ export function RelayTab({
       }
       return {
         ok: true,
+        mode: 'worker',
         label: d.label,
+        workerVersion: typeof d.workerVersion === 'string' && d.workerVersion.trim() ? d.workerVersion.trim() : undefined,
         active: d.active,
         max: d.max,
         requiresAuth: d.requiresAuth,
@@ -392,7 +417,10 @@ export function RelayTab({
                   {probe1?.ok && probe1.latencyMs !== undefined && (
                     <>
                       <span aria-hidden="true" className="text-[#6F7682]">·</span>
-                      <span className="text-[#4ADE80]">{probe1.latencyMs} ms</span>
+                      <span className="text-[#4ADE80]">
+                        {probe1.mode === 'worker' && probe1.workerVersion ? `v${probe1.workerVersion} · ` : ''}
+                        {probe1.latencyMs} ms
+                      </span>
                     </>
                   )}
                 </div>
@@ -445,7 +473,7 @@ export function RelayTab({
                       {!res
                         ? 'Siap (belum diuji)'
                         : res.ok
-                          ? `${res.active ?? 0}/${res.max ?? 20} slot · ${res.latencyMs ?? 0} ms`
+                          ? `${res.workerVersion ? `v${res.workerVersion} · ` : ''}${res.active ?? 0}/${res.max ?? 20} slot · ${res.latencyMs ?? 0} ms`
                           : 'Tidak merespons'}
                     </span>
                   </div>
@@ -456,6 +484,13 @@ export function RelayTab({
 
           {probe1 && !probe1.ok && (
             <p className="mt-3 text-xs text-[#FCA5A5]">{probe1.error}</p>
+          )}
+          {probe1?.ok && probe1.mode !== 'builtin' && serverConfig.devWorkerConfigured && isWorkerVersionOutdated(probe1.workerVersion) && (
+            <p className="mt-3 text-xs text-[#FBBF24]">
+              {probe1.workerVersion
+                ? `Worker Jalur 1 masih v${probe1.workerVersion}. Perbarui ke v${WORKER_COMPAT_VERSION} agar perbaikan siaran audio aktif.`
+                : `Worker Jalur 1 masih versi lama (< ${WORKER_COMPAT_VERSION}). Perbarui ke v${WORKER_COMPAT_VERSION} dan klik Deploy di Cloudflare.`}
+            </p>
           )}
           {probe1?.ok && probe1.requiresAuth === false && (
             <p className="mt-3 text-xs text-[#FBBF24]">
@@ -561,9 +596,16 @@ export function RelayTab({
             <div className="space-y-1">
               <div className={`text-xs font-mono-num ${probe2.ok ? 'text-[#4ADE80]' : 'text-[#FCA5A5]'}`}>
                 {probe2.ok
-                  ? `Terhubung · ${probe2.label ?? 'Jalur Pribadi'} · ${probe2.active ?? 0}/${probe2.max ?? 3} slot · ${probe2.latencyMs ?? 0} ms`
+                  ? `Terhubung · ${probe2.label ?? 'Jalur Pribadi'}${probe2.workerVersion ? ` · v${probe2.workerVersion}` : ''} · ${probe2.active ?? 0}/${probe2.max ?? 3} slot · ${probe2.latencyMs ?? 0} ms`
                   : probe2.error}
               </div>
+              {probe2.ok && isWorkerVersionOutdated(probe2.workerVersion) && (
+                <p className="text-[11px] text-[#FBBF24] leading-snug">
+                  {probe2.workerVersion
+                    ? `Worker Jalur 2 masih v${probe2.workerVersion}. Salin kode Worker v${WORKER_COMPAT_VERSION} di bawah lalu klik Deploy di Cloudflare.`
+                    : `Worker Jalur 2 masih versi lama (< ${WORKER_COMPAT_VERSION}). Klik Salin Kode Siap Pakai di bawah, tempel di editor Worker Cloudflare, lalu klik Deploy.`}
+                </p>
+              )}
               {probe2.ok && probe2.requiresAuth === false && (
                 <p className="text-[11px] text-[#FBBF24] leading-snug">
                   {probe2.warning ||
