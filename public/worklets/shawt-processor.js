@@ -5,11 +5,29 @@ class ShawtAudioProcessor extends AudioWorkletProcessor {
     this.routing = 'stereo';
     this.captureEnabled = false;
     this.meterEnabled = true;
+
+    // Manual Noise Gate + Soft Noise-Floor Expander (hysteresis + hold + smooth attack/release)
     this.gateEnabled = false;
+    this.softExpanderEnabled = false;
     this.gateThresholdLin = Math.pow(10, -48 / 20);
+    this.softThresholdLin = Math.pow(10, -54 / 20);
+    this.hysteresisRatio = Math.pow(10, -4.5 / 20); // -4.5 dB hysteresis prevents chatter
+    this.softFloorGain = 0.18; // -15 dB gentle attenuation when idle
+    this.hardFloorGain = 0.002; // -54 dB attenuation for manual gate
+
+    this.detEnv = 0;
+    this.detAttackCoeff = Math.exp(-1 / (sampleRate * 0.002)); // 2 ms fast peak catch
+    this.detDecayCoeff = Math.exp(-1 / (sampleRate * 0.045)); // 45 ms smooth detector decay
+
+    this.gateOpen = true;
+    this.gateHoldRemaining = 0;
     this.gateEnv = 1;
-    this.attackCoeff = Math.exp(-1 / (sampleRate * 0.005));
-    this.releaseCoeff = Math.exp(-1 / (sampleRate * 0.14));
+    this.gateHoldSamples = Math.round(sampleRate * 0.18); // 180 ms hold
+    this.softHoldSamples = Math.round(sampleRate * 0.22); // 220 ms hold
+    this.gateAttackCoeff = Math.exp(-1 / (sampleRate * 0.006)); // 6 ms attack
+    this.gateReleaseCoeff = Math.exp(-1 / (sampleRate * 0.16)); // 160 ms release
+    this.softAttackCoeff = Math.exp(-1 / (sampleRate * 0.004)); // 4 ms attack
+    this.softReleaseCoeff = Math.exp(-1 / (sampleRate * 0.24)); // 240 ms release
 
     this.pool = [];
     this.bufL = new Float32Array(this.bufferSize);
@@ -84,6 +102,9 @@ class ShawtAudioProcessor extends AudioWorkletProcessor {
           }
         }
         if (typeof msg.gateEnabled === 'boolean') this.gateEnabled = msg.gateEnabled;
+        if (typeof msg.softExpanderEnabled === 'boolean') {
+          this.softExpanderEnabled = msg.softExpanderEnabled;
+        }
         if (typeof msg.gateThresholdDb === 'number' && Number.isFinite(msg.gateThresholdDb)) {
           this.gateThresholdLin = Math.pow(10, msg.gateThresholdDb / 20);
         }
@@ -122,12 +143,21 @@ class ShawtAudioProcessor extends AudioWorkletProcessor {
     const outL = output && output[0] ? output[0] : null;
     const outR = output && output[1] ? output[1] : null;
 
-    const attackCoeff = this.attackCoeff;
-    const releaseCoeff = this.releaseCoeff;
     const routing = this.routing;
     const gateEnabled = this.gateEnabled;
+    const softExpanderEnabled = !gateEnabled && this.softExpanderEnabled;
+    const activeDynamics = gateEnabled || softExpanderEnabled;
     const meterEnabled = this.meterEnabled;
     const captureEnabled = this.captureEnabled;
+
+    const detAttack = this.detAttackCoeff;
+    const detDecay = this.detDecayCoeff;
+    const openThr = gateEnabled ? this.gateThresholdLin : this.softThresholdLin;
+    const closeThr = openThr * this.hysteresisRatio;
+    const holdSamples = gateEnabled ? this.gateHoldSamples : this.softHoldSamples;
+    const floorGain = gateEnabled ? this.hardFloorGain : this.softFloorGain;
+    const attackCoeff = gateEnabled ? this.gateAttackCoeff : this.softAttackCoeff;
+    const releaseCoeff = gateEnabled ? this.gateReleaseCoeff : this.softReleaseCoeff;
 
     if (captureEnabled && (this.bufL.length !== this.bufferSize || this.bufR.length !== this.bufferSize)) {
       const pair = this.acquirePair();
@@ -157,13 +187,37 @@ class ShawtAudioProcessor extends AudioWorkletProcessor {
         r = rawL;
       }
 
-      if (gateEnabled) {
+      if (activeDynamics) {
         const mag = Math.max(Math.abs(l), Math.abs(r));
-        const target = mag >= this.gateThresholdLin ? 1 : 0.015;
-        const coeff = target > this.gateEnv ? attackCoeff : releaseCoeff;
-        this.gateEnv = target + coeff * (this.gateEnv - target);
+        const detCoeff = mag > this.detEnv ? detAttack : detDecay;
+        this.detEnv = mag + detCoeff * (this.detEnv - mag);
+
+        if (this.detEnv >= openThr) {
+          this.gateOpen = true;
+          this.gateHoldRemaining = holdSamples;
+        } else if (this.gateOpen) {
+          if (this.detEnv >= closeThr) {
+            this.gateHoldRemaining = holdSamples;
+          } else if (this.gateHoldRemaining > 0) {
+            this.gateHoldRemaining -= 1;
+          } else {
+            this.gateOpen = false;
+          }
+        }
+
+        const target = this.gateOpen ? 1 : floorGain;
+        const envCoeff = target > this.gateEnv ? attackCoeff : releaseCoeff;
+        this.gateEnv = target + envCoeff * (this.gateEnv - target);
         l *= this.gateEnv;
         r *= this.gateEnv;
+      } else if (this.gateEnv < 0.9999) {
+        this.gateOpen = true;
+        this.gateEnv = 1 + this.softAttackCoeff * (this.gateEnv - 1);
+        l *= this.gateEnv;
+        r *= this.gateEnv;
+      } else {
+        this.gateOpen = true;
+        this.gateEnv = 1;
       }
 
       if (outL) outL[i] = l;

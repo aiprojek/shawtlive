@@ -472,12 +472,19 @@ export function DspTab({
             </div>
           )}
 
+          <ToggleSwitch
+            checked={dsp.deHumEnabled !== false}
+            onChange={(v) => onChange({ deHumEnabled: v })}
+            label="Peredam dengung & bising studio (De-Hum 50/60 Hz)"
+            description="Menyaring dengung listrik 50/60 Hz, getaran rendah, desis halus, dan meredam bising latar saat jeda bicara."
+          />
+
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 pt-1">
             <ToggleSwitch
               checked={dsp.highPassEnabled}
               onChange={(v) => onChange({ highPassEnabled: v })}
               label="High-Pass Filter (potong dengung)"
-              description="Mengurangi gemuruh angin, AC, atau getaran meja."
+              description="Mengurangi gemuruh angin, AC, atau getaran meja (24 dB/oktaf)."
             />
             {dsp.highPassEnabled && (
               <div>
@@ -500,7 +507,7 @@ export function DspTab({
             checked={dsp.gateEnabled}
             onChange={(v) => onChange({ gateEnabled: v })}
             label="Noise Gate"
-            description="Meredam suara latar secara halus saat tidak ada yang berbicara."
+            description="Meredam suara latar secara penuh dengan histeresis dan tahanan halus saat tidak ada yang berbicara."
           />
           {dsp.gateEnabled && (
             <div>

@@ -67,6 +67,8 @@ export function AudioTab({
   soundboardPads,
   playingPadIds,
   isLive,
+  deHumEnabled,
+  onToggleDeHum,
   onRefreshDevices,
   onChangeAudio,
   onChangeEncoding,
@@ -103,6 +105,8 @@ export function AudioTab({
   soundboardPads: SoundboardPadMeta[];
   playingPadIds: ReadonlySet<string>;
   isLive: boolean;
+  deHumEnabled: boolean;
+  onToggleDeHum: (next: boolean) => void;
   onRefreshDevices: () => void;
   onChangeAudio: (patch: Partial<AudioSettings>, reattachMic?: boolean) => void;
   onChangeEncoding: (patch: Partial<EncodingSettings>) => void;
@@ -254,6 +258,13 @@ export function AudioTab({
             checked={audio.autoGainControl}
             onChange={(v) => onChangeAudio({ autoGainControl: v }, true)}
             label="Kontrol gain otomatis browser (AGC)"
+            description="Matikan jika suara dengung ruangan membesar otomatis saat Anda berhenti berbicara."
+          />
+          <ToggleSwitch
+            checked={deHumEnabled}
+            onChange={onToggleDeHum}
+            label="Peredam dengung & bising studio (De-Hum 50/60 Hz)"
+            description="Filter khusus untuk memotong dengung listrik 50/60 Hz dan bising latar di luar pemrosesan browser."
           />
         </div>
       </div>

@@ -107,6 +107,7 @@ export interface DspSettings {
   rememberGain: boolean;
   highPassEnabled: boolean;
   highPassFreqHz: 80 | 120;
+  deHumEnabled: boolean;
   gateEnabled: boolean;
   gateThresholdDb: number;
   eqEnabled: boolean;
@@ -521,6 +522,7 @@ export function createDefaultConfig(): ShawtConfig {
       rememberGain: true,
       highPassEnabled: false,
       highPassFreqHz: 80,
+      deHumEnabled: true,
       gateEnabled: false,
       gateThresholdDb: -48,
       eqEnabled: false,

@@ -377,6 +377,7 @@ function sanitizeConfig(raw: unknown, defaults: ShawtConfig): ShawtConfig {
   merged.dsp.streamGainDb = clampNum(merged.dsp.streamGainDb, -30, 30, 0);
   merged.dsp.recordGainDb = clampNum(merged.dsp.recordGainDb, -30, 30, 0);
   merged.dsp.highPassFreqHz = merged.dsp.highPassFreqHz === 120 ? 120 : 80;
+  merged.dsp.deHumEnabled = merged.dsp.deHumEnabled !== false;
   merged.dsp.gateThresholdDb = clampNum(merged.dsp.gateThresholdDb, -72, 0, defaults.dsp.gateThresholdDb);
   merged.dsp.eqPreset = String(merged.dsp.eqPreset ?? 'Flat').slice(0, 64) || 'Flat';
   if (!Array.isArray(merged.dsp.eqGains) || merged.dsp.eqGains.length !== 10) {
@@ -816,6 +817,7 @@ export function exportButtRc(config: ShawtConfig, opts?: { includeSecrets?: bool
   lines.push(`record_gain_db = ${cfg.dsp.recordGainDb}`);
   lines.push(`high_pass_enabled = ${cfg.dsp.highPassEnabled ? 1 : 0}`);
   lines.push(`high_pass_freq_hz = ${cfg.dsp.highPassFreqHz}`);
+  lines.push(`de_hum_enabled = ${cfg.dsp.deHumEnabled ? 1 : 0}`);
   lines.push(`gate_enabled = ${cfg.dsp.gateEnabled ? 1 : 0}`);
   lines.push(`gate_threshold_db = ${cfg.dsp.gateThresholdDb}`);
   lines.push(`comp_attack_ms = ${cfg.dsp.compAttackMs}`);
@@ -1101,6 +1103,7 @@ export function importButtRcOrJson(text: string): ShawtConfig {
         rememberGain: parseBoolIni(main.remember_gain, undefined, defaults.dsp.rememberGain),
         highPassEnabled: parseBoolIni(extDsp.high_pass_enabled, undefined, defaults.dsp.highPassEnabled),
         highPassFreqHz: parseNumIni(extDsp.high_pass_freq_hz, undefined, defaults.dsp.highPassFreqHz) === 120 ? 120 : 80,
+        deHumEnabled: parseBoolIni(extDsp.de_hum_enabled, undefined, defaults.dsp.deHumEnabled),
         gateEnabled: parseBoolIni(extDsp.gate_enabled, undefined, defaults.dsp.gateEnabled),
         gateThresholdDb: parseNumIni(extDsp.gate_threshold_db, undefined, defaults.dsp.gateThresholdDb),
         eqEnabled: parseBoolIni(dsp.equalizer, undefined, defaults.dsp.eqEnabled),

@@ -2419,6 +2419,8 @@ export default function App() {
               soundboardPads={soundboardPads}
               playingPadIds={playingPadIds}
               isLive={connectionState === 'live' || connectionState === 'connecting' || connectionState === 'reconnecting'}
+              deHumEnabled={config.dsp.deHumEnabled !== false}
+              onToggleDeHum={(next) => handleChangeDsp({ deHumEnabled: next })}
               onRefreshDevices={refreshDevices}
               onChangeAudio={handleChangeAudio}
               onChangeEncoding={(patch) =>

@@ -152,6 +152,7 @@ export class ShawtAudioEngine {
   // Input nodes
   private primaryStream: MediaStream | null = null;
   private primarySource: MediaStreamAudioSourceNode | null = null;
+  private micAttachGen = 0;
   private primaryGain: GainNode | null = null;
   private primaryPttGain: GainNode | null = null;
   private primaryCrossGain: GainNode | null = null;
@@ -179,6 +180,9 @@ export class ShawtAudioEngine {
   private mixBus: GainNode | null = null;
   private gateWorklet: AudioWorkletNode | null = null;
   private hpFilter: BiquadFilterNode | null = null;
+  private hpFilter2: BiquadFilterNode | null = null;
+  private deHumNotches: BiquadFilterNode[] = [];
+  private deHissShelf: BiquadFilterNode | null = null;
   private eqFilters: BiquadFilterNode[] = [];
   private compressor: DynamicsCompressorNode | null = null;
   private compMakeup: GainNode | null = null;
@@ -323,7 +327,7 @@ export class ShawtAudioEngine {
       try {
         const osc = this.ctx.createOscillator();
         osc.type = 'sine';
-        osc.frequency.value = 20;
+        osc.frequency.value = 440;
         osc.connect(this.keepaliveGain);
         osc.start();
         this.keepaliveOsc = osc;
@@ -434,7 +438,7 @@ export class ShawtAudioEngine {
     this.secondaryGain.connect(this.secondaryCrossGain).connect(this.secondaryDuckGain).connect(this.mixBus);
     this.soundboardGain.connect(this.secondaryDuckGain);
 
-    // DSP Chain: Noise Gate -> HPF -> 10-band EQ -> Compressor -> Makeup -> Limiter
+    // DSP Chain: Noise Gate / Soft Expander -> 24dB/oct HPF -> De-Hum Notches -> 10-band EQ -> De-Hiss Shelf -> Compressor -> Makeup -> Limiter
     this.gateWorklet = new AudioWorkletNode(ctx, 'shawt-audio-processor', {
       numberOfInputs: 1,
       numberOfOutputs: 1,
@@ -446,11 +450,30 @@ export class ShawtAudioEngine {
       meterEnabled: false,
       routing: 'stereo',
       gateEnabled: false,
+      softExpanderEnabled: false,
     });
 
     this.hpFilter = ctx.createBiquadFilter();
     this.hpFilter.type = 'highpass';
     this.hpFilter.Q.value = 0.707;
+
+    this.hpFilter2 = ctx.createBiquadFilter();
+    this.hpFilter2.type = 'highpass';
+    this.hpFilter2.Q.value = 0.707;
+
+    this.deHumNotches = [50, 60, 100, 120].map((freq) => {
+      const f = ctx.createBiquadFilter();
+      f.type = 'peaking';
+      f.frequency.value = freq;
+      f.Q.value = 10;
+      f.gain.value = 0;
+      return f;
+    });
+
+    this.deHissShelf = ctx.createBiquadFilter();
+    this.deHissShelf.type = 'highshelf';
+    this.deHissShelf.frequency.value = 10000;
+    this.deHissShelf.gain.value = 0;
 
     this.eqFilters = EQ_BANDS.map((freq) => {
       const f = ctx.createBiquadFilter();
@@ -472,12 +495,18 @@ export class ShawtAudioEngine {
     let head: AudioNode = this.mixBus;
     head.connect(this.gateWorklet);
     this.gateWorklet.connect(this.hpFilter);
-    head = this.hpFilter;
+    this.hpFilter.connect(this.hpFilter2);
+    head = this.hpFilter2;
+    for (const notch of this.deHumNotches) {
+      head.connect(notch);
+      head = notch;
+    }
     for (const band of this.eqFilters) {
       head.connect(band);
       head = band;
     }
-    head.connect(this.compressor);
+    head.connect(this.deHissShelf);
+    this.deHissShelf.connect(this.compressor);
     this.compressor.connect(this.compMakeup);
     this.compMakeup.connect(this.limiter);
     const dspTail: AudioNode = this.limiter;
@@ -524,12 +553,12 @@ export class ShawtAudioEngine {
     // so mobile/desktop browsers keep MediaSession, AudioContext, and WebSocket active when minimized.
     this.keepaliveDest = ctx.createMediaStreamDestination();
     this.keepaliveGain = ctx.createGain();
-    this.keepaliveGain.gain.value = 0.00002;
+    this.keepaliveGain.gain.value = 0.000001;
     this.keepaliveGain.connect(this.keepaliveDest);
     this.keepaliveAudioEl = document.createElement('audio');
     this.keepaliveAudioEl.loop = true;
     this.keepaliveAudioEl.setAttribute('playsinline', '');
-    this.keepaliveAudioEl.volume = 1;
+    this.keepaliveAudioEl.volume = 0.01;
     this.keepaliveAudioEl.srcObject = this.keepaliveDest.stream;
 
     // Record branch
@@ -548,10 +577,12 @@ export class ShawtAudioEngine {
       type: 'config',
       meterEnabled: false,
       gateEnabled: false,
+      softExpanderEnabled: false,
     });
     this.streamWorklet.port.postMessage({
       type: 'config',
       gateEnabled: false,
+      softExpanderEnabled: false,
     });
     this.recordWorklet.port.onmessage = (e) => this.handleRecordWorkletMessage(e.data);
     this.recMediaDest = ctx.createMediaStreamDestination();
@@ -565,6 +596,8 @@ export class ShawtAudioEngine {
 
   async attachPrimaryMic(audio: AudioSettings): Promise<void> {
     if (!this.ctx || !this.primaryGain) return;
+    const attachGen = ++this.micAttachGen;
+
     if (this.primarySource) {
       try { this.primarySource.disconnect(); } catch {}
       this.primarySource = null;
@@ -574,13 +607,21 @@ export class ShawtAudioEngine {
       this.primaryStream = null;
     }
 
+    const browserVoiceActive =
+      Boolean(audio.echoCancellation) ||
+      Boolean(audio.noiseSuppression) ||
+      Boolean(audio.autoGainControl);
+
     const constraints: MediaTrackConstraints = {
-      echoCancellation: audio.echoCancellation,
-      noiseSuppression: audio.noiseSuppression,
-      autoGainControl: audio.autoGainControl,
+      echoCancellation: Boolean(audio.echoCancellation),
+      noiseSuppression: Boolean(audio.noiseSuppression),
+      autoGainControl: Boolean(audio.autoGainControl),
       channelCount: { ideal: audio.channels },
-      sampleRate: { ideal: audio.sampleRate },
     };
+    // Hindari paksaan sampleRate non-native saat WebRTC voice processing aktif
+    if (!browserVoiceActive) {
+      constraints.sampleRate = { ideal: audio.sampleRate };
+    }
     const hasSpecificDevice = Boolean(audio.primaryDeviceId && audio.primaryDeviceId !== 'default');
     if (hasSpecificDevice) {
       constraints.deviceId = { exact: audio.primaryDeviceId };
@@ -601,8 +642,15 @@ export class ShawtAudioEngine {
           throw innerErr;
         }
       }
+
+      if (attachGen !== this.micAttachGen || !this.ctx || this.ctx.state === 'closed' || !this.primaryGain) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+
       this.primaryStream = stream;
-      stream.getAudioTracks().forEach((track) => {
+      const tracks = stream.getAudioTracks();
+      tracks.forEach((track) => {
         track.onended = () => {
           if (this.primaryStream === stream && this.isStreaming) {
             this.callbacks.onLog('warn', 'Perangkat mikrofon utama terputus di tengah siaran.');
@@ -624,8 +672,18 @@ export class ShawtAudioEngine {
       });
       this.primarySource = this.ctx.createMediaStreamSource(stream);
       this.primarySource.connect(this.primaryGain);
-      this.callbacks.onLog('info', `Mikrofon utama aktif (${this.ctx.sampleRate} Hz).`);
+
+      const trackSettings = tracks[0]?.getSettings?.();
+      const micSr = trackSettings?.sampleRate ?? this.ctx.sampleRate;
+      const ecLabel = trackSettings?.echoCancellation ? 'On' : 'Off';
+      const nsLabel = trackSettings?.noiseSuppression ? 'On' : 'Off';
+      const agcLabel = trackSettings?.autoGainControl ? 'On' : 'Off';
+      this.callbacks.onLog(
+        'info',
+        `Mikrofon utama aktif (${micSr} Hz · EC:${ecLabel} · NS:${nsLabel} · AGC:${agcLabel}).`,
+      );
     } catch (err) {
+      if (attachGen !== this.micAttachGen) return;
       const msg = err instanceof Error ? err.message : 'Izin mikrofon ditolak.';
       this.callbacks.onLog('warn', `Mikrofon tidak dapat dibuka: ${msg}`);
       throw new Error(`Tidak dapat mengakses mikrofon: ${msg}`);
@@ -916,9 +974,21 @@ export class ShawtAudioEngine {
   applyDspSettings(dsp: DspSettings): void {
     if (!this.ctx) return;
     const t = this.ctx.currentTime;
+    const deHum = dsp.deHumEnabled !== false;
+    const hpFreq = dsp.highPassEnabled ? dsp.highPassFreqHz : deHum ? 75 : 10;
 
     if (this.hpFilter) {
-      this.hpFilter.frequency.setTargetAtTime(dsp.highPassEnabled ? dsp.highPassFreqHz : 10, t, 0.02);
+      this.hpFilter.frequency.setTargetAtTime(hpFreq, t, 0.02);
+    }
+    if (this.hpFilter2) {
+      this.hpFilter2.frequency.setTargetAtTime(hpFreq, t, 0.02);
+    }
+
+    this.deHumNotches.forEach((f) => {
+      f.gain.setTargetAtTime(deHum ? -22 : 0, t, 0.02);
+    });
+    if (this.deHissShelf) {
+      this.deHissShelf.gain.setTargetAtTime(deHum ? -3.5 : 0, t, 0.02);
     }
 
     this.eqFilters.forEach((f, idx) => {
@@ -959,6 +1029,7 @@ export class ShawtAudioEngine {
       type: 'config',
       gateEnabled: dsp.gateEnabled,
       gateThresholdDb: dsp.gateThresholdDb,
+      softExpanderEnabled: deHum && !dsp.gateEnabled,
     });
   }
 

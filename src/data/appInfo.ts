@@ -7,7 +7,7 @@ export const APP_DESCRIPTION =
  * Selaraskan nilai ini dengan field "version" di package.json dan README.md setiap kali merilis versi baru.
  * Mengikuti Semantic Versioning 2.0.0 (lihat bagian Standar Pemversian di README.md).
  */
-export const APP_VERSION = '1.0.5';
+export const APP_VERSION = '1.0.6';
 export const APP_RELEASE_DATE = '21 Desember 2026';
 export const WORKER_COMPAT_VERSION = '1.5';
 
@@ -70,6 +70,25 @@ export interface ReleaseNote {
 }
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
+  {
+    version: '1.0.6',
+    date: '21 Des 2026',
+    title: 'Peredam Dengung 50/60 Hz & Penyempurnaan Noise Gate Studio',
+    items: [
+      {
+        kind: 'Baru',
+        text: 'Menambahkan fitur Peredam Dengung & Bising Studio (De-Hum) aktif bawaan: memotong dengung listrik 50/60 Hz beserta harmoniknya (100/120 Hz), saringan sub-bass 24 dB/oktaf, pengurang desis ADC 10 kHz, serta peredam bising latar halus saat jeda bicara.',
+      },
+      {
+        kind: 'Perbaikan',
+        text: 'Memperbaiki Noise Gate AudioWorklet dengan detektor amplop, histeresis 4,5 dB, dan waktu tahan 180 ms agar tidak lagi menghasilkan suara bergetar/dengung kasar (chatter) saat memotong kebisingan.',
+      },
+      {
+        kind: 'Perbaikan',
+        text: 'Menghilangkan osilasi 20 Hz dari jalur keepalive latar belakang, mencegah konflik sample-rate paksa dengan pemrosesan suara browser (EC/NS/AGC), serta mencegah mikrofon ganda akibat pemanggilan ulang getUserMedia yang bertumpuk.',
+      },
+    ],
+  },
   {
     version: '1.0.5',
     date: '21 Des 2026',
