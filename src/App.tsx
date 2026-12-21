@@ -86,6 +86,7 @@ import {
   sendAppOpenPing,
   subscribeNativeResume,
 } from './utils/telemetry';
+import { probePath1Workers } from './utils/relayProbe';
 
 const AudioTab = lazy(() => import('./components/AudioTab').then((m) => ({ default: m.AudioTab })));
 const ConnectionsTab = lazy(() => import('./components/ConnectionsTab').then((m) => ({ default: m.ConnectionsTab })));
@@ -465,23 +466,15 @@ export default function App() {
           };
         });
         if (data.devWorkerConfigured && navigator.onLine) {
-          void fetchWithTimeout(
-            '/api/relay/probe',
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ target: 'dev' }),
-            },
-            8_000,
-          )
-            .then(async (probeRes) => {
-              const pCt = (probeRes.headers.get('content-type') || '').toLowerCase();
-              if (!probeRes.ok || !pCt.includes('application/json')) return;
-              const probeData = (await probeRes.json()) as {
-                ok?: boolean;
-                active?: number;
-                max?: number;
-              };
+          const cfgForProbe = {
+            devWorkerConfigured: Boolean(data.devWorkerConfigured),
+            devWorkerWsUrl: data.devWorkerWsUrl ?? null,
+            devWorkerLabel: data.devWorkerLabel ?? 'Jalur Utama',
+            devWorkerRequiresAuth: Boolean(data.devWorkerRequiresAuth),
+            devWorkers: data.devWorkers,
+          };
+          void probePath1Workers(cfgForProbe)
+            .then((probeData) => {
               if (probeData.ok && typeof probeData.max === 'number' && probeData.max > 0) {
                 setRelayServerConfig((prev) => ({
                   ...prev,

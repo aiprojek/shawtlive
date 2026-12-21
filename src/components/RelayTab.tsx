@@ -17,39 +17,16 @@ import type { RelayPathChoice, RelayServerConfig, RelaySettings } from '../types
 import { triggerDownload } from '../utils/config';
 import { fetchWithTimeout } from '../utils/fetchWithTimeout';
 import {
+  probePath1Workers,
+  probeWorkerDirect,
+  type ProbeResult,
+} from '../utils/relayProbe';
+import {
   FieldLabel,
   SectionHeading,
   StudioInput,
   ToggleSwitch,
 } from './ui/Controls';
-
-interface DevWorkerProbeItem {
-  index: number;
-  configuredLabel?: string;
-  ok: boolean;
-  label?: string;
-  active?: number;
-  max?: number;
-  requiresAuth?: boolean;
-  warning?: string;
-  latencyMs?: number;
-  error?: string;
-}
-
-interface ProbeResult {
-  ok: boolean;
-  mode?: 'worker' | 'builtin';
-  label?: string;
-  active?: number;
-  max?: number;
-  latencyMs?: number;
-  requiresAuth?: boolean;
-  warning?: string;
-  policy?: { locked?: boolean; allowedBitrates?: number[] };
-  error?: string;
-  workers?: DevWorkerProbeItem[];
-  checkedAt: number;
-}
 
 /**
  * Menyesuaikan salinan worker.js untuk pemakaian pribadi (Jalur 2) agar
@@ -101,77 +78,6 @@ export function RelayTab({
 
   const personalWorkerCode = useMemo(() => buildPersonalWorkerCode(workerJsRaw), []);
 
-  const probePath2Direct = async (): Promise<ProbeResult | null> => {
-    let raw = relay.path2Url.trim();
-    if (!raw) return null;
-    if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(raw)) raw = `https://${raw}`;
-    let parsed: URL;
-    try {
-      parsed = new URL(raw);
-    } catch {
-      return { ok: false, error: 'Format URL Worker Jalur 2 tidak valid.', checkedAt: Date.now() };
-    }
-    if (parsed.protocol === 'ws:') parsed.protocol = 'http:';
-    if (parsed.protocol === 'wss:') parsed.protocol = 'https:';
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-      return { ok: false, error: 'URL Worker harus diawali https:// atau http://.', checkedAt: Date.now() };
-    }
-    const base = `${parsed.origin}${parsed.pathname.replace(/\/ws\/?$/i, '').replace(/\/+$/, '')}`;
-    const t0 = Date.now();
-    try {
-      const directRes = await fetchWithTimeout(`${base}/health`, {}, 5000);
-      if (!directRes.ok) {
-        return {
-          ok: false,
-          error: `Worker merespons HTTP ${directRes.status}.`,
-          checkedAt: Date.now(),
-        };
-      }
-      const ct = (directRes.headers.get('content-type') || '').toLowerCase();
-      if (!ct.includes('application/json')) {
-        return {
-          ok: false,
-          error: 'Endpoint Worker tidak mengembalikan respons JSON yang valid.',
-          checkedAt: Date.now(),
-        };
-      }
-      const d = (await directRes.json()) as {
-        ok?: boolean;
-        label?: string;
-        active?: number;
-        max?: number;
-        requiresAuth?: boolean;
-        warning?: string;
-        policy?: { locked?: boolean; allowedBitrates?: number[] };
-      };
-      if (!d || typeof d !== 'object' || d.ok !== true) {
-        return {
-          ok: false,
-          error: 'Respons Worker tidak sesuai format ShawtLive.',
-          checkedAt: Date.now(),
-        };
-      }
-      return {
-        ok: true,
-        mode: 'worker',
-        label: d.label,
-        active: d.active,
-        max: d.max,
-        requiresAuth: d.requiresAuth,
-        warning: typeof d.warning === 'string' ? d.warning : undefined,
-        policy: d.policy,
-        latencyMs: Date.now() - t0,
-        checkedAt: Date.now(),
-      };
-    } catch {
-      return {
-        ok: false,
-        error: 'Gagal menghubungi Worker secara langsung. Pastikan URL benar dan CORS/origin diizinkan.',
-        checkedAt: Date.now(),
-      };
-    }
-  };
-
   const runProbe = useCallback(
     async (which: RelayPathChoice, shouldRefreshConfig = true) => {
       if (!navigator.onLine) {
@@ -186,34 +92,8 @@ export function RelayTab({
       }
       setProbing(which);
       try {
-        const res = await fetchWithTimeout(
-          '/api/relay/probe',
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(
-              which === 'path1' ? { target: 'dev' } : { target: 'custom', url: relay.path2Url },
-            ),
-          },
-          10_000,
-        );
-        const ct = (res.headers.get('content-type') || '').toLowerCase();
-        if (!ct.includes('application/json')) {
-          if (which === 'path2') {
-            const direct = await probePath2Direct();
-            if (direct) setProbe2(direct);
-            return;
-          }
-          setProbe1({
-            ok: false,
-            error: 'Endpoint uji Jalur 1 tidak tersedia di hosting statis ini.',
-            checkedAt: Date.now(),
-          });
-          return;
-        }
-        const data = (await res.json()) as Omit<ProbeResult, 'checkedAt'>;
-        const result: ProbeResult = { ...data, checkedAt: Date.now() };
         if (which === 'path1') {
+          const result = await probePath1Workers(serverConfig);
           setProbe1(result);
           if (result.ok && result.max) {
             onPath1SlotDetected?.({ active: result.active ?? 0, max: result.max });
@@ -221,29 +101,52 @@ export function RelayTab({
           if (shouldRefreshConfig) {
             onRefreshConfig();
           }
-        } else if (!result.ok && res.status === 404) {
-          const direct = await probePath2Direct();
-          setProbe2(direct ?? result);
+          return;
+        }
+
+        const res = await fetchWithTimeout(
+          '/api/relay/probe',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ target: 'custom', url: relay.path2Url }),
+          },
+          10_000,
+        );
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (!ct.includes('application/json')) {
+          const direct = await probeWorkerDirect(relay.path2Url);
+          setProbe2(direct);
+          return;
+        }
+        const data = (await res.json()) as Omit<ProbeResult, 'checkedAt'>;
+        const result: ProbeResult = { ...data, checkedAt: Date.now() };
+        if (!result.ok) {
+          const direct = await probeWorkerDirect(relay.path2Url);
+          setProbe2(direct.ok ? direct : result);
         } else {
           setProbe2(result);
         }
       } catch {
         if (which === 'path2') {
-          const direct = await probePath2Direct();
-          if (direct) {
-            setProbe2(direct);
-            return;
-          }
+          const direct = await probeWorkerDirect(relay.path2Url);
+          setProbe2(direct);
+          return;
         }
-        const err: ProbeResult = { ok: false, error: 'Gagal menghubungi server uji.', checkedAt: Date.now() };
-        if (which === 'path1') setProbe1(err);
-        else setProbe2(err);
+        setProbe1({ ok: false, error: 'Gagal menghubungi server uji.', checkedAt: Date.now() });
       } finally {
         setProbing(null);
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [relay.path2Url],
+    [
+      relay.path2Url,
+      serverConfig.devWorkerConfigured,
+      serverConfig.devWorkerLabel,
+      serverConfig.devWorkerRequiresAuth,
+      serverConfig.devWorkerWsUrl,
+      serverConfig.devWorkers,
+    ],
   );
 
   useEffect(() => {
@@ -456,6 +359,7 @@ export function RelayTab({
                       {w.index + 1}. {w.label}
                     </span>
                     <span
+                      title={!res?.ok ? res?.error : undefined}
                       className={`font-mono-num ${
                         !res
                           ? 'text-[#8B92A0]'
