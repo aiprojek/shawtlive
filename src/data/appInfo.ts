@@ -7,9 +7,9 @@ export const APP_DESCRIPTION =
  * Selaraskan nilai ini dengan field "version" di package.json dan README.md setiap kali merilis versi baru.
  * Mengikuti Semantic Versioning 2.0.0 (lihat bagian Standar Pemversian di README.md).
  */
-export const APP_VERSION = '1.0.4';
+export const APP_VERSION = '1.0.5';
 export const APP_RELEASE_DATE = '21 Desember 2026';
-export const WORKER_COMPAT_VERSION = '1.4';
+export const WORKER_COMPAT_VERSION = '1.5';
 
 export interface ProjectLink {
   label: string;
@@ -70,6 +70,22 @@ export interface ReleaseNote {
 }
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
+  {
+    version: '1.0.5',
+    date: '21 Des 2026',
+    title: 'Perbaikan Penerimaan Frame Audio WebSocket (Blob & ArrayBuffer) di Cloudflare Worker',
+    workerUpdated: true,
+    items: [
+      {
+        kind: 'Perbaikan',
+        text: 'Mengatur server.binaryType = "arraybuffer" sebelum accept() sekaligus mendukung penerimaan frame biner berbentuk Blob di Cloudflare Worker (v1.5) agar paket audio dari browser tidak diabaikan pada runtime Cloudflare terbaru (compatibility_date Maret 2026 ke atas).',
+      },
+      {
+        kind: 'Perbaikan',
+        text: 'Aplikasi kini otomatis memperingatkan saat Worker terhubung masih berada di bawah v1.5 agar pengguna langsung memperbarui skrip Worker di Cloudflare.',
+      },
+    ],
+  },
   {
     version: '1.0.4',
     date: '21 Des 2026',

@@ -11,7 +11,7 @@ import { connect } from 'cloudflare:sockets';
 const DEFAULT_LOCKED_PROFILE = true;
 const DEFAULT_MAX_CONNECTIONS = 20;
 const DEFAULT_WORKER_LABEL = 'Jalur Utama';
-const WORKER_SCRIPT_VERSION = '1.4';
+const WORKER_SCRIPT_VERSION = '1.5';
 
 let activeSessions = 0;
 const activeByIp = new Map();
@@ -951,6 +951,11 @@ async function handleWebSocket(request, env, ctx) {
 
   const pair = new WebSocketPair();
   const [client, server] = Object.values(pair);
+  try {
+    server.binaryType = 'arraybuffer';
+  } catch {
+    // Abaikan bila runtime tidak mengizinkan setter binaryType
+  }
   server.accept();
 
   const sendJson = (obj) => {
@@ -1432,8 +1437,11 @@ async function handleWebSocket(request, env, ctx) {
       return;
     }
 
-    if (ready && writer && (event.data instanceof ArrayBuffer || ArrayBuffer.isView(event.data))) {
-      const len = event.data.byteLength;
+    const isBlob = typeof Blob !== 'undefined' && event.data instanceof Blob;
+    const isBinary =
+      event.data instanceof ArrayBuffer || ArrayBuffer.isView(event.data) || isBlob;
+    if (ready && writer && isBinary) {
+      const len = isBlob ? event.data.size : event.data.byteLength;
       if (len === 0) return;
       binaryFramesIn += 1;
       binaryBytesIn += len;
@@ -1490,8 +1498,9 @@ async function handleWebSocket(request, env, ctx) {
 
       stallSince = 0;
       pendingBytes += len;
-      const chunk =
-        event.data instanceof ArrayBuffer
+      const chunkOrPromise = isBlob
+        ? event.data.arrayBuffer().then((buf) => new Uint8Array(buf))
+        : event.data instanceof ArrayBuffer
           ? new Uint8Array(event.data).slice()
           : new Uint8Array(event.data.buffer, event.data.byteOffset, event.data.byteLength).slice();
       const targetWriter = writer;
@@ -1501,6 +1510,12 @@ async function handleWebSocket(request, env, ctx) {
           return;
         }
         try {
+          const chunk =
+            chunkOrPromise instanceof Uint8Array ? chunkOrPromise : await chunkOrPromise;
+          if (released || writer !== targetWriter) {
+            pendingBytes = Math.max(0, pendingBytes - len);
+            return;
+          }
           await targetWriter.write(chunk);
           pendingBytes = Math.max(0, pendingBytes - len);
           bytesSent += len;

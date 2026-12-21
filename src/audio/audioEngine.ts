@@ -19,10 +19,29 @@ import type {
   StreamInfoProfile,
   TlsSettings,
 } from '../types/broadcast';
+import { WORKER_COMPAT_VERSION } from '../data/appInfo';
 import { dbToLinear, linearToDb } from '../utils/config';
 import { fetchWithTimeout } from '../utils/fetchWithTimeout';
 import { buildWavBlob } from './wavEncoder';
 import { WhipPublisher } from './whipClient';
+
+function isWorkerOutdated(version: string | null): boolean {
+  if (!version) return true;
+  const parse = (v: string) =>
+    v
+      .trim()
+      .split('.')
+      .map((n) => Number.parseInt(n, 10) || 0);
+  const actual = parse(version);
+  const target = parse(WORKER_COMPAT_VERSION);
+  const len = Math.max(actual.length, target.length);
+  for (let i = 0; i < len; i += 1) {
+    const a = actual[i] ?? 0;
+    const b = target[i] ?? 0;
+    if (a !== b) return a < b;
+  }
+  return false;
+}
 
 export interface EngineCallbacks {
   onMeter: (snapshot: MeterSnapshot) => void;
@@ -1651,14 +1670,17 @@ export class ShawtAudioEngine {
           const active = Number(msg.active ?? 0);
           const max = Number(msg.max ?? 0);
           const relayDetail = isCloudflareWorker
-            ? ` · ${workerVer ? `Worker v${workerVer}` : 'Worker versi lama (< 1.4)'}${relayHost ? ` @ ${relayHost}` : ''}`
+            ? ` · ${workerVer ? `Worker v${workerVer}` : `Worker versi lama (< ${WORKER_COMPAT_VERSION})`}${relayHost ? ` @ ${relayHost}` : ''}`
             : '';
           this.callbacks.onLog(
             'success',
             `On Air melalui ${pathLabel} (${eff.codec.toUpperCase()} ${eff.bitrate} kbps · ${(eff.sampleRate / 1000).toFixed(1)} kHz · ${eff.channels === 1 ? 'Mono' : 'Stereo'}${relayDetail}).`,
           );
-          if (isCloudflareWorker && !workerVer) {
-            const oldWarn = `Worker aktif di ${relayHost || pathLabel} masih versi lama (< 1.4). Salin kode Worker terbaru dari tab Koneksi → Jalur lalu klik Deploy di Cloudflare.`;
+          const outdatedWorker = isCloudflareWorker && isWorkerOutdated(workerVer);
+          if (outdatedWorker) {
+            const oldWarn = workerVer
+              ? `Worker aktif di ${relayHost || pathLabel} masih v${workerVer} (perlu v${WORKER_COMPAT_VERSION} agar paket audio terbaca). Salin ulang kode Worker terbaru dari tab Koneksi → Jalur lalu klik Deploy di Cloudflare.`
+              : `Worker aktif di ${relayHost || pathLabel} masih versi lama (< ${WORKER_COMPAT_VERSION}). Salin kode Worker terbaru dari tab Koneksi → Jalur lalu klik Deploy di Cloudflare.`;
             this.callbacks.onLog('warn', oldWarn);
             this.setTransportHealthWarning(oldWarn);
           }
@@ -1669,7 +1691,7 @@ export class ShawtAudioEngine {
             bytesSent: 0,
             latencyMs: null,
             error: null,
-            healthWarning: isCloudflareWorker && !workerVer ? this.transportHealthWarning : null,
+            healthWarning: outdatedWorker ? this.transportHealthWarning : null,
             slotInfo: max > 0 ? { active, max } : null,
           });
           const sendPing = () => {
@@ -1774,8 +1796,10 @@ export class ShawtAudioEngine {
             const relayHostLabel = this.activeRelayHost || pathLabel;
             const verTag = workerVer ? `v${workerVer} ` : '';
             let msgWarn: string;
-            if (this.activeIsCloudflareWorker && !workerVer) {
-              msgWarn = `Worker di ${relayHostLabel} masih versi lama (< 1.4) dan belum meneruskan audio ke server (relay→server: 0 B). Pastikan kode Worker terbaru sudah di-deploy di alamat tersebut.`;
+            if (this.activeIsCloudflareWorker && isWorkerOutdated(workerVer)) {
+              msgWarn = workerVer
+                ? `Worker di ${relayHostLabel} masih v${workerVer} dan belum membaca paket audio browser (perlu v${WORKER_COMPAT_VERSION}). Perbarui & Deploy kode Worker terbaru di Cloudflare.`
+                : `Worker di ${relayHostLabel} masih versi lama (< ${WORKER_COMPAT_VERSION}) dan belum meneruskan audio ke server (relay→server: 0 B). Pastikan kode Worker terbaru sudah di-deploy di alamat tersebut.`;
             } else if (workerFramesIn === 0) {
               msgWarn = `Paket audio browser belum terbaca di Worker ${verTag}(${relayHostLabel}). Cek koneksi WebSocket/proxy.`;
             } else if (workerWriteErrors > 0) {
