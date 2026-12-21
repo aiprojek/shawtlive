@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   Copy,
@@ -97,6 +97,7 @@ export function RelayTab({
   const [probing, setProbing] = useState<'path1' | 'path2' | null>(null);
   const [probe1, setProbe1] = useState<ProbeResult | null>(null);
   const [probe2, setProbe2] = useState<ProbeResult | null>(null);
+  const autoProbedPath1Ref = useRef(false);
 
   const personalWorkerCode = useMemo(() => buildPersonalWorkerCode(workerJsRaw), []);
 
@@ -171,73 +172,86 @@ export function RelayTab({
     }
   };
 
-  const runProbe = async (which: RelayPathChoice) => {
-    if (!navigator.onLine) {
-      const err: ProbeResult = {
-        ok: false,
-        error: 'Perangkat sedang offline. Uji jalur memerlukan koneksi internet.',
-        checkedAt: Date.now(),
-      };
-      if (which === 'path1') setProbe1(err);
-      else setProbe2(err);
-      return;
-    }
-    setProbing(which);
-    try {
-      const res = await fetchWithTimeout(
-        '/api/relay/probe',
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(
-            which === 'path1' ? { target: 'dev' } : { target: 'custom', url: relay.path2Url },
-          ),
-        },
-        10_000,
-      );
-      const ct = (res.headers.get('content-type') || '').toLowerCase();
-      if (!ct.includes('application/json')) {
-        if (which === 'path2') {
-          const direct = await probePath2Direct();
-          if (direct) setProbe2(direct);
-          return;
-        }
-        setProbe1({
+  const runProbe = useCallback(
+    async (which: RelayPathChoice, shouldRefreshConfig = true) => {
+      if (!navigator.onLine) {
+        const err: ProbeResult = {
           ok: false,
-          error: 'Endpoint uji Jalur 1 tidak tersedia di hosting statis ini.',
+          error: 'Perangkat sedang offline. Uji jalur memerlukan koneksi internet.',
           checkedAt: Date.now(),
-        });
+        };
+        if (which === 'path1') setProbe1(err);
+        else setProbe2(err);
         return;
       }
-      const data = (await res.json()) as Omit<ProbeResult, 'checkedAt'>;
-      const result: ProbeResult = { ...data, checkedAt: Date.now() };
-      if (which === 'path1') {
-        setProbe1(result);
-        if (result.ok && result.max) {
-          onPath1SlotDetected?.({ active: result.active ?? 0, max: result.max });
-        }
-        onRefreshConfig();
-      } else if (!result.ok && res.status === 404) {
-        const direct = await probePath2Direct();
-        setProbe2(direct ?? result);
-      } else {
-        setProbe2(result);
-      }
-    } catch {
-      if (which === 'path2') {
-        const direct = await probePath2Direct();
-        if (direct) {
-          setProbe2(direct);
+      setProbing(which);
+      try {
+        const res = await fetchWithTimeout(
+          '/api/relay/probe',
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(
+              which === 'path1' ? { target: 'dev' } : { target: 'custom', url: relay.path2Url },
+            ),
+          },
+          10_000,
+        );
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (!ct.includes('application/json')) {
+          if (which === 'path2') {
+            const direct = await probePath2Direct();
+            if (direct) setProbe2(direct);
+            return;
+          }
+          setProbe1({
+            ok: false,
+            error: 'Endpoint uji Jalur 1 tidak tersedia di hosting statis ini.',
+            checkedAt: Date.now(),
+          });
           return;
         }
+        const data = (await res.json()) as Omit<ProbeResult, 'checkedAt'>;
+        const result: ProbeResult = { ...data, checkedAt: Date.now() };
+        if (which === 'path1') {
+          setProbe1(result);
+          if (result.ok && result.max) {
+            onPath1SlotDetected?.({ active: result.active ?? 0, max: result.max });
+          }
+          if (shouldRefreshConfig) {
+            onRefreshConfig();
+          }
+        } else if (!result.ok && res.status === 404) {
+          const direct = await probePath2Direct();
+          setProbe2(direct ?? result);
+        } else {
+          setProbe2(result);
+        }
+      } catch {
+        if (which === 'path2') {
+          const direct = await probePath2Direct();
+          if (direct) {
+            setProbe2(direct);
+            return;
+          }
+        }
+        const err: ProbeResult = { ok: false, error: 'Gagal menghubungi server uji.', checkedAt: Date.now() };
+        if (which === 'path1') setProbe1(err);
+        else setProbe2(err);
+      } finally {
+        setProbing(null);
       }
-      const err: ProbeResult = { ok: false, error: 'Gagal menghubungi server uji.', checkedAt: Date.now() };
-      if (which === 'path1') setProbe1(err);
-      else setProbe2(err);
-    } finally {
-      setProbing(null);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [relay.path2Url],
+  );
+
+  useEffect(() => {
+    if (serverConfig.devWorkerConfigured && !autoProbedPath1Ref.current && navigator.onLine) {
+      autoProbedPath1Ref.current = true;
+      void runProbe('path1', false);
     }
-  };
+  }, [runProbe, serverConfig.devWorkerConfigured]);
 
   const handleCopyCode = async () => {
     try {
@@ -312,12 +326,18 @@ export function RelayTab({
     : probe1?.ok && probe1.max
       ? `${probe1.active ?? 0}/${probe1.max} slot`
       : activeSlotInfo
-        ? `${activeSlotInfo.active}/${activeSlotInfo.max} slot`
-        : serverConfig.devWorkerConfigured
-          ? 'Belum diuji'
-          : serverConfig.builtInRelay.max > 0
-            ? `${serverConfig.builtInRelay.active}/${serverConfig.builtInRelay.max} slot`
-            : 'Memeriksa...';
+        ? serverConfig.builtInRelay.max > activeSlotInfo.max
+          ? `${activeSlotInfo.active}/${activeSlotInfo.max} (total ${serverConfig.builtInRelay.max} slot)`
+          : `${activeSlotInfo.active}/${activeSlotInfo.max} slot`
+        : serverConfig.builtInRelay.max > 0
+          ? `${serverConfig.builtInRelay.active}/${serverConfig.builtInRelay.max} slot`
+        : probing === 'path1'
+          ? 'Memeriksa...'
+          : probe1 && !probe1.ok
+            ? 'Tidak merespons'
+            : serverConfig.devWorkerConfigured
+              ? 'Belum diuji'
+              : 'Memeriksa...';
 
   const path1Title = isPath1Unavailable
     ? 'Utama (Belum Aktif)'

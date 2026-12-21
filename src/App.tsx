@@ -441,22 +441,60 @@ export default function App() {
       const ct = (res.headers.get('content-type') || '').toLowerCase();
       if (res.ok && ct.includes('application/json')) {
         const data = (await res.json()) as Partial<RelayServerConfig>;
-        setRelayServerConfig((prev) => ({
-          ...prev,
-          ...data,
-          builtinRelayAvailable:
-            typeof data.builtinRelayAvailable === 'boolean'
-              ? data.builtinRelayAvailable
-              : !(data.builtinRelayDisabled && data.devWorkerConfigured),
-          path1Policy: {
-            ...DEFAULT_PATH1_POLICY,
-            ...(data.path1Policy ?? {}),
-          },
-          builtInRelay: {
+        setRelayServerConfig((prev) => {
+          const nextBuiltIn = {
             ...prev.builtInRelay,
             ...(data.builtInRelay ?? {}),
-          },
-        }));
+          };
+          if (data.devWorkerConfigured && prev.builtInRelay.max > 0 && (data.builtInRelay?.max ?? 0) === 0) {
+            nextBuiltIn.active = prev.builtInRelay.active;
+            nextBuiltIn.max = prev.builtInRelay.max;
+          }
+          return {
+            ...prev,
+            ...data,
+            builtinRelayAvailable:
+              typeof data.builtinRelayAvailable === 'boolean'
+                ? data.builtinRelayAvailable
+                : !(data.builtinRelayDisabled && data.devWorkerConfigured),
+            path1Policy: {
+              ...DEFAULT_PATH1_POLICY,
+              ...(data.path1Policy ?? {}),
+            },
+            builtInRelay: nextBuiltIn,
+          };
+        });
+        if (data.devWorkerConfigured && navigator.onLine) {
+          void fetchWithTimeout(
+            '/api/relay/probe',
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ target: 'dev' }),
+            },
+            8_000,
+          )
+            .then(async (probeRes) => {
+              const pCt = (probeRes.headers.get('content-type') || '').toLowerCase();
+              if (!probeRes.ok || !pCt.includes('application/json')) return;
+              const probeData = (await probeRes.json()) as {
+                ok?: boolean;
+                active?: number;
+                max?: number;
+              };
+              if (probeData.ok && typeof probeData.max === 'number' && probeData.max > 0) {
+                setRelayServerConfig((prev) => ({
+                  ...prev,
+                  builtInRelay: {
+                    ...prev.builtInRelay,
+                    active: Number(probeData.active ?? 0),
+                    max: probeData.max!,
+                  },
+                }));
+              }
+            })
+            .catch(() => {});
+        }
       } else {
         setRelayServerConfig(INITIAL_RELAY_CFG);
       }
@@ -2346,7 +2384,17 @@ export default function App() {
           }}
           onFetchSongUrlNow={() => fetchSongFromUrl(true)}
           onNotify={showToast}
-          onPath1SlotDetected={(slot) => setActiveSlotInfo(slot)}
+          onPath1SlotDetected={(slot) => {
+            setActiveSlotInfo(slot);
+            setRelayServerConfig((prev) => ({
+              ...prev,
+              builtInRelay: {
+                ...prev.builtInRelay,
+                active: slot.active,
+                max: slot.max,
+              },
+            }));
+          }}
         />
       );
     }
@@ -2420,7 +2468,13 @@ export default function App() {
                   : config.relay.preferredPath
               }
               relayServerConfig={relayServerConfig}
-              path1MaxSlots={activePath === 'path1' || activePath === null ? activeSlotInfo?.max : undefined}
+              path1MaxSlots={
+                activePath === 'path1' || activePath === null
+                  ? relayServerConfig.builtInRelay.max > 0
+                    ? Math.max(relayServerConfig.builtInRelay.max, activeSlotInfo?.max ?? 0)
+                    : activeSlotInfo?.max
+                  : undefined
+              }
               inputDevices={inputDevices}
               outputDevices={outputDevices}
               deckTrackName={deckTrackName}
