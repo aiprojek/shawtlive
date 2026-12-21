@@ -15,6 +15,7 @@ import { triggerDownload } from '../utils/config';
 import { CONFIG_CRYPTO_MIN_PASSPHRASE } from '../utils/configCrypto';
 import { AboutTab } from './AboutTab';
 import { BroadcastHistoryPanel } from './BroadcastHistoryPanel';
+import { GuideTab, type GuideNavigateTarget } from './GuideTab';
 import { PWAInstallButton } from './PWAControls';
 import {
   ConfirmBanner,
@@ -27,7 +28,7 @@ import {
   ToggleSwitch,
 } from './ui/Controls';
 
-export type MoreSubTab = 'midi' | 'tls' | 'misc' | 'history' | 'log' | 'about';
+export type MoreSubTab = 'midi' | 'tls' | 'misc' | 'history' | 'log' | 'guide' | 'about';
 
 const MIDI_ACTIONS: Array<{ action: MidiAction; label: string; kind: 'button' | 'fader' }> = [
   { action: 'toggleBroadcast', label: 'Mulai / Hentikan Siaran', kind: 'button' },
@@ -77,6 +78,7 @@ export function MoreTab({
   broadcastSessions = [],
   onDeleteBroadcastSession,
   onClearBroadcastSessions,
+  onNavigate,
 }: {
   subTab: MoreSubTab;
   onSubTabChange: (t: MoreSubTab) => void;
@@ -110,6 +112,7 @@ export function MoreTab({
   broadcastSessions?: BroadcastSessionRecord[];
   onDeleteBroadcastSession?: (id: string) => void;
   onClearBroadcastSessions?: () => void;
+  onNavigate?: (tab: GuideNavigateTarget['tab'], sub?: string) => void;
 }) {
   const importRef = useRef<HTMLInputElement | null>(null);
   const caRef = useRef<HTMLInputElement | null>(null);
@@ -160,6 +163,7 @@ export function MoreTab({
           { value: 'midi', label: 'MIDI' },
           { value: 'tls', label: 'TLS' },
           { value: 'log', label: 'Log' },
+          { value: 'guide', label: 'Panduan' },
           { value: 'about', label: 'Tentang' },
         ]}
       />
@@ -225,7 +229,7 @@ export function MoreTab({
           <div className="border-t border-white/[0.07] pt-5 space-y-4">
             <SectionHeading
               title="Cadangan & File Konfigurasi Lengkap"
-              description="Mencakup seluruh pengaturan aplikasi: semua server (termasuk WHIP & TURN), info stream, Worker pribadi Jalur 2, lagu & stream, audio & encoding, DSP, rekaman, MIDI, TLS, dan tampilan."
+              description="Mencakup seluruh pengaturan aplikasi: semua server (termasuk WHIP & TURN), info stream, Worker pribadi Jalur 2, judul & stream, audio & encoding, DSP, rekaman, MIDI, TLS, dan tampilan."
             />
 
             {configSummary && (
@@ -457,7 +461,14 @@ export function MoreTab({
             <p>Alt + Shift + B (Mulai/Hentikan Siaran) · Alt + Shift + R (Rekam) · Alt + Shift + M (Bisu Siaran) · Tahan Spasi (Push-to-Talk saat aktif)</p>
           </div>
 
-          <div className="border-t border-white/[0.07] pt-3">
+          <div className="border-t border-white/[0.07] pt-3 flex flex-wrap items-center gap-x-4 gap-y-1">
+            <button
+              type="button"
+              onClick={() => onSubTabChange('guide')}
+              className="inline-flex min-h-[40px] items-center gap-1.5 text-xs font-medium text-[#E5E7EB] hover:text-white transition-colors"
+            >
+              <span>Panduan penggunaan &amp; alur setup →</span>
+            </button>
             <button
               type="button"
               onClick={() => onSubTabChange('about')}
@@ -669,7 +680,7 @@ export function MoreTab({
         <div className="space-y-4">
           <SectionHeading
             title="Riwayat Aktivitas Siaran"
-            description="Catatan koneksi, pembaruan lagu, dan rekaman pada sesi ini (password tidak pernah dicatat)."
+            description="Catatan koneksi, pembaruan judul siaran, dan rekaman pada sesi ini (password tidak pernah dicatat)."
             action={
               <div className="flex items-center gap-1.5">
                 <button
@@ -730,6 +741,8 @@ export function MoreTab({
           </div>
         </div>
       )}
+
+      {subTab === 'guide' && <GuideTab onNavigate={onNavigate} />}
 
       {subTab === 'about' && (
         <AboutTab

@@ -666,11 +666,11 @@ export default function App() {
             if (activeSessionRef.current) {
               activeSessionRef.current.songChanges.push({ at: Date.now(), title: formatted });
             }
-            addLog('success', `Judul lagu terkirim lewat Worker: ${formatted}`);
-            showToast('Judul lagu diperbarui');
+            addLog('success', `Judul siaran terkirim lewat Worker: ${formatted}`);
+            showToast('Judul siaran diperbarui');
             return { ok: true };
           }
-          lastErrMsg = wsRes.error || 'Gagal memperbarui judul lagu lewat Worker.';
+          lastErrMsg = wsRes.error || 'Gagal memperbarui judul siaran lewat Worker.';
           isAuthRejection = Boolean(
             wsRes.status === 401 ||
               wsRes.status === 403 ||
@@ -678,7 +678,7 @@ export default function App() {
           );
           if (isAuthRejection) {
             addLog('warn', lastErrMsg);
-            showToast('Judul lagu gagal diperbarui di server');
+            showToast('Judul siaran gagal diperbarui di server');
             return { ok: false, authRejected: true };
           }
         }
@@ -716,8 +716,8 @@ export default function App() {
             if (activeSessionRef.current) {
               activeSessionRef.current.songChanges.push({ at: Date.now(), title: formatted });
             }
-            addLog('success', `Judul lagu terkirim: ${formatted}`);
-            showToast('Judul lagu diperbarui');
+            addLog('success', `Judul siaran terkirim: ${formatted}`);
+            showToast('Judul siaran diperbarui');
             return { ok: true };
           }
           lastErrMsg = data.error || lastErrMsg;
@@ -785,8 +785,8 @@ export default function App() {
                 if (activeSessionRef.current) {
                   activeSessionRef.current.songChanges.push({ at: Date.now(), title: formatted });
                 }
-                addLog('success', `Judul lagu terkirim lewat Worker: ${formatted}`);
-                showToast('Judul lagu diperbarui');
+                addLog('success', `Judul siaran terkirim lewat Worker: ${formatted}`);
+                showToast('Judul siaran diperbarui');
                 return { ok: true };
               }
               if (wData.error) lastErrMsg = wData.error;
@@ -805,9 +805,9 @@ export default function App() {
         }
       }
 
-      const finalMsg = lastErrMsg || 'Gagal menghubungi server untuk memperbarui judul lagu.';
+      const finalMsg = lastErrMsg || 'Gagal menghubungi server untuk memperbarui judul siaran.';
       addLog('warn', finalMsg);
-      showToast('Judul lagu gagal diperbarui di server');
+      showToast('Judul siaran gagal diperbarui di server');
       return { ok: false, authRejected: isAuthRejection };
     },
     [addLog, showToast],
@@ -1812,7 +1812,7 @@ export default function App() {
   const fetchSongFromUrl = useCallback(async (manual = false) => {
     const cfg = configRef.current;
     if (!cfg.stream.songUrl.trim()) {
-      if (manual) showToast('Masukkan URL sumber judul lagu terlebih dahulu.');
+      if (manual) showToast('Masukkan URL sumber judul siaran terlebih dahulu.');
       return;
     }
     try {
@@ -1831,7 +1831,7 @@ export default function App() {
       const contentType = res.headers.get('content-type') || '';
       if (!contentType.includes('application/json')) {
         if (manual) {
-          const msg = 'Respons server judul lagu tidak valid.';
+          const msg = 'Respons server judul siaran tidak valid.';
           showToast(msg);
           addLog('warn', msg);
         }
@@ -1840,24 +1840,24 @@ export default function App() {
       const data = (await res.json()) as { ok?: boolean; song?: string; error?: string };
       if (!data.ok) {
         if (manual) {
-          const msg = data.error || 'Gagal mengambil judul lagu dari URL.';
+          const msg = data.error || 'Gagal mengambil judul siaran dari URL.';
           showToast(msg);
           addLog('warn', msg);
         }
         return;
       }
       if (!data.song) {
-        if (manual) showToast('URL tidak mengembalikan judul lagu.');
+        if (manual) showToast('URL tidak mengembalikan judul siaran.');
         return;
       }
       if (data.song === lastAutoSongRef.current) {
-        if (manual) showToast('Judul lagu belum berubah.');
+        if (manual) showToast('Judul siaran belum berubah.');
         return;
       }
       lastAutoSongRef.current = data.song;
       handleSendSong(data.song);
     } catch {
-      if (manual) showToast('Gagal menghubungi URL judul lagu.');
+      if (manual) showToast('Gagal menghubungi URL judul siaran.');
     }
   }, [addLog, handleSendSong, showToast]);
 
@@ -2578,7 +2578,7 @@ export default function App() {
         if (handle) {
           songFileHandleRef.current = handle;
           setSongFileName(handle.name);
-          addLog('info', `Memantau file judul lagu: ${handle.name}`);
+          addLog('info', `Memantau file judul siaran: ${handle.name}`);
         }
       } catch {
         // cancelled
@@ -2793,6 +2793,7 @@ export default function App() {
       <MoreTab
         subTab={moreSub}
         onSubTabChange={setMoreSub}
+        onNavigate={handleNavigate}
         midi={config.midi}
         midiSupported={midiSupported}
         midiInputs={midiInputs}

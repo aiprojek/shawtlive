@@ -705,7 +705,7 @@ export function BroadcastDeck({
       {/* Quick Song Update */}
       <form onSubmit={handleSongSubmit} className="pt-3 border-t border-white/[0.06] space-y-2">
         <label htmlFor="quick-song-input" className="block text-xs font-medium text-[#A1A7B3]">
-          Kirim judul lagu cepat
+          Kirim judul siaran cepat
         </label>
         <div className="flex items-center gap-2">
           <input
@@ -717,13 +717,13 @@ export function BroadcastDeck({
               setSongDraft(v);
               onDraftSongChange?.(v);
             }}
-            placeholder="Artis - Judul Lagu"
+            placeholder="Judul / Pengisi Siaran"
             className="min-w-0 flex-1 min-h-[44px] rounded-xl bg-[#1A1D22] border border-white/[0.09] px-3.5 text-base sm:text-sm text-[#F3F4F6] placeholder:text-[#6B7280] focus:border-[#E5483F]/70 focus:outline-none"
           />
           <button
             type="submit"
             disabled={!songDraft.trim() || !activeServer || activeServer.type === 'whip'}
-            aria-label="Kirim judul lagu"
+            aria-label="Kirim judul siaran"
             className="flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-xl bg-[#22262E] border border-white/[0.09] px-3.5 text-xs font-semibold text-[#F3F4F6] hover:bg-[#2A2F39] disabled:opacity-40 transition-colors whitespace-nowrap shrink-0"
           >
             <Send className="h-3.5 w-3.5" />

@@ -247,7 +247,7 @@ export function AudioTab({
             checked={audio.echoCancellation}
             onChange={(v) => onChangeAudio({ echoCancellation: v }, true)}
             label="Peredam gema browser (Echo Cancellation)"
-            description="Matikan saat menyiarkan musik atau memakai audio interface agar suara tidak terkompresi."
+            description="Matikan saat menyiarkan audio program atau memakai audio interface agar suara tidak terkompresi."
           />
           <ToggleSwitch
             checked={audio.noiseSuppression}
@@ -273,7 +273,7 @@ export function AudioTab({
       <div className="border-t border-white/[0.07] pt-5 space-y-4">
         <SectionHeading
           title="Input Audio Sekunder"
-          description="Gabungkan mikrofon kedua, audio tab/sistem, musik lokal, atau nada kalibrasi dengan crossfader."
+          description="Gabungkan mikrofon kedua, audio tab/sistem, file audio lokal, atau nada kalibrasi dengan crossfader."
         />
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
@@ -287,7 +287,7 @@ export function AudioTab({
               <option value="none">Nonaktif</option>
               <option value="device">Perangkat mikrofon / input lain</option>
               <option value="display">Audio tab / layar sistem</option>
-              <option value="file">File audio lokal (Musik / Jingle)</option>
+              <option value="file">File audio lokal (Jingle / Latar / Rekaman)</option>
               <option value="tone">Nada uji kalibrasi (Sine)</option>
             </StudioSelect>
           </div>
@@ -370,7 +370,7 @@ export function AudioTab({
                 className="flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#22262E] border border-white/[0.08] px-3 text-xs font-medium text-[#F3F4F6] hover:bg-[#2B303A] whitespace-nowrap shrink-0"
               >
                 <Upload className="h-3.5 w-3.5" />
-                <span>Tambah Lagu</span>
+                <span>Tambah Audio</span>
               </button>
             </div>
 
@@ -428,7 +428,7 @@ export function AudioTab({
                     onClick={onToggleDeckLoopQueue}
                     aria-pressed={deckLoopQueue}
                     aria-label="Ulangi antrean"
-                    title="Ulangi antrean lagu"
+                    title="Ulangi antrean audio"
                     className={`flex h-10 w-10 items-center justify-center rounded-xl border shrink-0 ${
                       deckLoopQueue
                         ? 'bg-[#252A33] border-[#E5483F]/60 text-[#F87171]'
@@ -512,7 +512,7 @@ export function AudioTab({
               <ToggleSwitch
                 checked={songUpdateFromDeck}
                 onChange={onToggleSongUpdateFromDeck}
-                label="Kirim judul lagu otomatis saat trek berganti"
+                label="Kirim judul siaran otomatis saat audio berganti"
                 description="Memakai nama file (tanpa ekstensi) sebagai judul siaran saat sedang live."
               />
             </div>
@@ -548,7 +548,7 @@ export function AudioTab({
       <div className="border-t border-white/[0.07] pt-5 space-y-4">
         <SectionHeading
           title="Talkover, Auto-Ducking & Push-to-Talk"
-          description="Mengecilkan musik/soundboard secara halus saat penyiar berbicara, atau menahan mikrofon tertutup hingga tombol bicara ditekan."
+          description="Mengecilkan audio latar & soundboard secara halus saat penyiar berbicara, atau menahan mikrofon tertutup hingga tombol bicara ditekan."
         />
         <div className="space-y-1">
           <ToggleSwitch
@@ -562,7 +562,7 @@ export function AudioTab({
           <div>
             <FieldLabel
               htmlFor="duck-depth"
-              label="Redaman musik (Talkover/Duck)"
+              label="Redaman audio latar (Talkover/Duck)"
               value={`${audio.duckingDepthDb} dB`}
             />
             <input
@@ -1038,7 +1038,7 @@ export function AudioTab({
                           onChangeEncoding({ opusApp: e.target.value as EncodingSettings['opusApp'] })
                         }
                       >
-                        <option value="audio">Musik / Umum</option>
+                        <option value="audio">Audio Umum</option>
                         <option value="voip">Suara / Bicara</option>
                         <option value="lowdelay">Latensi Ekstra Rendah</option>
                       </StudioSelect>

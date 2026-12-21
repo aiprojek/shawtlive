@@ -1333,7 +1333,7 @@ export class ShawtAudioEngine {
     if (primaryTrack && (primaryTrack.muted || primaryTrack.readyState !== 'live')) {
       return 'Mikrofon dibisukan oleh perangkat/OS (mis. saat aplikasi di latar belakang atau dipakai aplikasi lain).';
     }
-    return 'Data siaran terkirim, tetapi sinyal audio sangat sunyi (< -65 dBFS). Mulai bicara, putar lagu di Web Deck, atau cek mikrofon.';
+    return 'Data siaran terkirim, tetapi sinyal audio sangat sunyi (< -65 dBFS). Mulai bicara, putar audio di Web Deck, atau cek mikrofon.';
   }
 
   async startBroadcast(args: StreamStartArgs): Promise<void> {
@@ -2068,7 +2068,7 @@ export class ShawtAudioEngine {
   sendMetadata(song: string): Promise<{ ok: boolean; unsupported?: boolean; status?: number; error?: string }> {
     const cleanSong = song.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 300);
     if (!cleanSong) {
-      return Promise.resolve({ ok: false, error: 'Judul lagu kosong.' });
+      return Promise.resolve({ ok: false, error: 'Judul siaran kosong.' });
     }
     const ws = this.ws;
     if (!this.isStreaming || !this.activeIsCloudflareWorker || !ws || ws.readyState !== WebSocket.OPEN) {

@@ -59,7 +59,7 @@ export function exportBroadcastSessionsCsv(sessions: BroadcastSessionRecord[]): 
     'Jumlah Ganti Judul',
     'Jumlah Reconnect',
     'Alasan Berhenti',
-    'Daftar Judul Lagu',
+    'Daftar Judul Siaran',
   ];
 
   const rows = sessions.map((s) => [
@@ -103,12 +103,12 @@ export function exportBroadcastSessionsTxt(sessions: BroadcastSessionRecord[]): 
     lines.push(`Reconnect      : ${s.reconnectCount}x`);
     lines.push(`Status Berhenti: ${stopReasonLabel(s.stopReason)}`);
     if (s.songChanges.length > 0) {
-      lines.push('Judul Lagu:');
+      lines.push('Judul Siaran:');
       for (const c of s.songChanges) {
         lines.push(`  - [${new Date(c.at).toLocaleTimeString('id-ID')}] ${c.title}`);
       }
     } else {
-      lines.push('Judul Lagu     : (tidak ada)');
+      lines.push('Judul Siaran   : (tidak ada)');
     }
     lines.push('');
   });

@@ -48,7 +48,7 @@ export function LandingPage({ onOpenApp }: { onOpenApp: () => void }) {
       num: '01.',
       title: 'Multi-Protokol Siaran Langsung',
       span: 'lg:col-span-7',
-      body: 'Terhubung ke Icecast, SHOUTcast v1/v2, Radio.co, dan WebRTC WHIP (termasuk server TURN opsional). Kelola banyak profil server lengkap dengan sambung ulang otomatis, deteksi perpindahan jaringan (Wi-Fi ↔ Seluler), jadwal mulai otomatis, timer berhenti hitung mundur, pengiriman judul lagu dengan jalur cadangan, dan pemantauan jumlah pendengar langsung lewat server maupun Worker.',
+      body: 'Terhubung ke Icecast, SHOUTcast v1/v2, Radio.co, dan WebRTC WHIP (termasuk server TURN opsional). Kelola banyak profil server lengkap dengan sambung ulang otomatis, deteksi perpindahan jaringan (Wi-Fi ↔ Seluler), jadwal mulai otomatis, timer berhenti hitung mundur, pengiriman judul siaran dengan jalur cadangan, dan pemantauan jumlah pendengar langsung lewat server maupun Worker.',
       meta: 'Icecast · SHOUTcast v1/v2 · Radio.co · WebRTC WHIP',
     },
     {
@@ -62,14 +62,14 @@ export function LandingPage({ onOpenApp }: { onOpenApp: () => void }) {
       num: '03.',
       title: 'Studio Audio, Cek Mic & DSP Real-Time',
       span: 'lg:col-span-5',
-      body: 'Input ganda dengan Web Deck antrean lagu dan kirim judul otomatis, Cek Mic 5 detik dengan target volume LUFS (est.) & rekomendasi gain, Talkover/Auto-Ducking, Push-to-Talk, 6 pad soundboard, EQ 10 pita dengan preset kustom, peredam dengung 50/60 Hz (De-Hum), high-pass, noise gate, kompresor, dan limiter.',
+      body: 'Input ganda dengan Web Deck antrean audio dan kirim judul otomatis, Cek Mic 5 detik dengan target volume LUFS (est.) & rekomendasi gain, Talkover/Auto-Ducking, Push-to-Talk, 6 pad soundboard, EQ 10 pita dengan preset kustom, peredam dengung 50/60 Hz (De-Hum), high-pass, noise gate, kompresor, dan limiter.',
       meta: 'Web Audio API · LUFS Meter · EQ 10 Pita',
     },
     {
       num: '04.',
       title: 'Rekaman Lokal, Riwayat Log & Offline PWA',
       span: 'lg:col-span-7',
-      body: 'Rekam dalam format WAV, MP3 (Web Worker), atau WebM Opus dengan simpan bertahap dan pemulihan draf otomatis saat tab tertutup. Simpan riwayat log sesi siaran (durasi, judul lagu, puncak pendengar, reconnect) dan ekspor ke CSV/TXT. Aplikasi bisa dipasang sebagai PWA dan dibuka penuh saat offline, lengkap dengan dukungan kontroler MIDI dan pintasan keyboard.',
+      body: 'Rekam dalam format WAV, MP3 (Web Worker), atau WebM Opus dengan simpan bertahap dan pemulihan draf otomatis saat tab tertutup. Simpan riwayat log sesi siaran (durasi, judul siaran, puncak pendengar, reconnect) dan ekspor ke CSV/TXT. Aplikasi bisa dipasang sebagai PWA dan dibuka penuh saat offline, lengkap dengan dukungan kontroler MIDI dan pintasan keyboard.',
       meta: 'IndexedDB · CSV / TXT · WAV / MP3 / WebM · PWA',
     },
   ];

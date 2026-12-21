@@ -434,7 +434,7 @@ export function inspectMetadataResponse(
     if (status === 401 || status === 403) {
       return { ok: false, reason: `Otentikasi pembaruan judul ditolak server (HTTP ${status}). Periksa password/username admin atau source.` };
     }
-    return { ok: false, reason: `Server menolak pembaruan lagu (HTTP ${status}).` };
+    return { ok: false, reason: `Server menolak pembaruan judul siaran (HTTP ${status}).` };
   }
 
   if (protocol === 'shoutcast1' || protocol === 'shoutcast2') {
@@ -442,7 +442,7 @@ export function inspectMetadataResponse(
     if (
       /\b(invalid password|invalid administrator password|wrong password|unauthorized|not authorized|access denied)\b/i.test(text)
     ) {
-      return { ok: false, reason: 'Password admin/source SHOUTcast ditolak saat memperbarui judul lagu.' };
+      return { ok: false, reason: 'Password admin/source SHOUTcast ditolak saat memperbarui judul siaran.' };
     }
     if (/\b(stream not found|no such stream|invalid sid|unknown stream)\b/i.test(text)) {
       return { ok: false, reason: 'Stream ID (SID) SHOUTcast tidak ditemukan atau belum aktif.' };

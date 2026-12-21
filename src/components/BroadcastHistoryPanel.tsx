@@ -41,7 +41,7 @@ export function BroadcastHistoryPanel({
     <div className="space-y-4">
       <SectionHeading
         title="Riwayat Log Siaran"
-        description="Ringkasan sesi siaran tersimpan lokal di perangkat (waktu, durasi, judul lagu, puncak pendengar, dan reconnect)."
+        description="Ringkasan sesi siaran tersimpan lokal di perangkat (waktu, durasi, judul siaran, puncak pendengar, dan reconnect)."
         action={
           sessions.length > 0 ? (
             <div className="flex items-center gap-1.5">
@@ -123,7 +123,7 @@ export function BroadcastHistoryPanel({
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#9CA3AF]">
                       <span>Pendengar maks: {s.peakListeners !== null ? s.peakListeners : '—'}</span>
                       <span aria-hidden="true">·</span>
-                      <span>{s.songChanges.length} judul lagu</span>
+                      <span>{s.songChanges.length} judul siaran</span>
                       <span aria-hidden="true">·</span>
                       <span>Reconnect: {s.reconnectCount}x</span>
                       <span aria-hidden="true">·</span>
@@ -160,7 +160,7 @@ export function BroadcastHistoryPanel({
                       )}
                     </div>
                     {s.songChanges.length === 0 ? (
-                      <p className="text-[#6F7682]">Tidak ada perubahan judul lagu pada sesi ini.</p>
+                      <p className="text-[#6F7682]">Tidak ada perubahan judul siaran pada sesi ini.</p>
                     ) : (
                       <div className="space-y-1 max-h-40 overflow-auto">
                         {s.songChanges.map((c, idx) => (

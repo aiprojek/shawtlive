@@ -359,7 +359,7 @@ export function ConnectionsTab({
           { value: 'servers', label: 'Server' },
           { value: 'relay', label: 'Jalur Worker' },
           { value: 'info', label: 'Info Stream' },
-          { value: 'song', label: 'Lagu & Stream' },
+          { value: 'song', label: 'Judul & Stream' },
         ]}
       />
 
@@ -1049,7 +1049,7 @@ export function ConnectionsTab({
           {/* Manual song update */}
           <div className="space-y-3">
             <SectionHeading
-              title="Pembaruan Judul Lagu"
+              title="Pembaruan Judul Siaran"
               description="Mountpoint Icecast dan password SHOUTcast otomatis di-URL-encode agar aman untuk karakter khusus."
             />
             <form
@@ -1065,7 +1065,7 @@ export function ConnectionsTab({
               <StudioInput
                 value={manualSong}
                 onChange={(e) => setManualSong(e.target.value)}
-                placeholder="Ketik Artis - Judul Lagu"
+                placeholder="Ketik Judul / Pengisi Siaran"
               />
               <button
                 type="submit"
@@ -1133,7 +1133,7 @@ export function ConnectionsTab({
             <ToggleSwitch
               checked={stream.songUpdateFromFile}
               onChange={(v) => onChangeStream({ songUpdateFromFile: v })}
-              label="Baca judul lagu otomatis dari file .txt"
+              label="Baca judul siaran otomatis dari file .txt"
               description="Cocok untuk keluaran Now Playing dari software DJ atau pemutar lokal."
             />
             {stream.songUpdateFromFile && (
@@ -1186,13 +1186,13 @@ export function ConnectionsTab({
             <ToggleSwitch
               checked={stream.songUpdateFromUrl}
               onChange={(v) => onChangeStream({ songUpdateFromUrl: v })}
-              label="Ambil judul lagu otomatis dari URL"
+              label="Ambil judul siaran otomatis dari URL"
               description="Mendukung teks polos atau respons JSON (mis. now_playing.song.text)."
             />
             {stream.songUpdateFromUrl && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="sm:col-span-2">
-                  <FieldLabel htmlFor="song-url" label="URL sumber judul lagu" />
+                  <FieldLabel htmlFor="song-url" label="URL sumber judul siaran" />
                   <StudioInput
                     id="song-url"
                     value={stream.songUrl}

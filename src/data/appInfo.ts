@@ -89,8 +89,12 @@ export const RELEASE_NOTES: readonly ReleaseNote[] = [
         text: 'Deteksi perpindahan jaringan otomatis (Wi-Fi ↔ Seluler / offline) untuk mempercepat sambung ulang dan langsung menguji ulang jalur siaran.',
       },
       {
+        kind: 'Baru',
+        text: 'Panduan Penggunaan lengkap di Lainnya → Panduan: dilengkapi pencarian, alur setup 6 langkah dengan pintas menu, penjelasan fungsi tiap fitur, pintasan keyboard, tips stabilitas, serta tanya jawab pemecahan masalah.',
+      },
+      {
         kind: 'Peningkatan',
-        text: 'Layar konsol kini menampilkan durasi rekaman dan hitung mundur secara bersamaan beserta status jaringan, pengiriman judul lagu otomatis beralih ke jalur cadangan saat soket terkendala, tampilan opsi jalur relay dan tab ponsel dirapikan, cek mic lebih hemat baterai, serta penambahan unit test dasar.',
+        text: 'Layar konsol kini menampilkan durasi rekaman dan hitung mundur secara bersamaan beserta status jaringan, pengiriman judul siaran otomatis beralih ke jalur cadangan saat soket terkendala, tampilan opsi jalur relay dan tab ponsel dirapikan, cek mic lebih hemat baterai, serta penambahan unit test dasar.',
       },
       {
         kind: 'Peningkatan',
@@ -109,7 +113,7 @@ export const RELEASE_NOTES: readonly ReleaseNote[] = [
     items: [
       {
         kind: 'Baru',
-        text: 'Siaran radio langsung dari browser dan ponsel ke server Icecast, SHOUTcast v1/v2, Radio.co, serta WebRTC WHIP (termasuk server TURN kustom), lengkap dengan multi-profil, sambung ulang otomatis, pengiriman judul lagu real-time via soket TCP, serta pemantauan jumlah pendengar.',
+        text: 'Siaran radio langsung dari browser dan ponsel ke server Icecast, SHOUTcast v1/v2, Radio.co, serta WebRTC WHIP (termasuk server TURN kustom), lengkap dengan multi-profil, sambung ulang otomatis, pengiriman judul siaran real-time via soket TCP, serta pemantauan jumlah pendengar.',
       },
       {
         kind: 'Baru',
@@ -117,7 +121,7 @@ export const RELEASE_NOTES: readonly ReleaseNote[] = [
       },
       {
         kind: 'Baru',
-        text: 'Studio audio dan DSP real-time: input ganda dengan antrean lagu (Web Deck) dan kirim judul otomatis, Talkover/Auto-Ducking, Push-to-Talk, 6 pad soundboard, EQ 10 pita + preset kustom, High-Pass Filter 24 dB/oktaf, kompresor, limiter, Noise Gate berhisteresis 4,5 dB, serta fitur Peredam Dengung & Bising Studio (De-Hum 50/60 Hz) aktif bawaan.',
+        text: 'Studio audio dan DSP real-time: input ganda dengan antrean audio (Web Deck) dan kirim judul otomatis, Talkover/Auto-Ducking, Push-to-Talk, 6 pad soundboard, EQ 10 pita + preset kustom, High-Pass Filter 24 dB/oktaf, kompresor, limiter, Noise Gate berhisteresis 4,5 dB, serta fitur Peredam Dengung & Bising Studio (De-Hum 50/60 Hz) aktif bawaan.',
       },
       {
         kind: 'Baru',
