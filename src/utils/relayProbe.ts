@@ -133,20 +133,39 @@ export async function probeWorkerDirect(
   }
 }
 
+const PATH1_PROBE_CACHE_TTL_MS = 25_000;
+let path1ProbeCache: { key: string; result: ProbeResult; expiresAt: number } | null = null;
+let path1ProbeInFlight: { key: string; promise: Promise<ProbeResult> } | null = null;
+
 /**
  * Menguji seluruh Worker Jalur 1 via /api/relay/probe, lalu otomatis fallback
  * ke pemeriksaan langsung dari browser untuk Worker yang gagal dijangkau dari
  * server/Pages Function (misalnya Cloudflare Error 1042 antar Worker satu akun).
+ * Menggunakan cache singkat dan deduplikasi request aktif kecuali `opts.force` = true.
  */
 export async function probePath1Workers(
   serverConfig: Pick<
     RelayServerConfig,
     'devWorkerConfigured' | 'devWorkerWsUrl' | 'devWorkerLabel' | 'devWorkerRequiresAuth' | 'devWorkers'
   >,
+  opts?: { force?: boolean },
 ): Promise<ProbeResult> {
   const knownWorkers = getKnownDevWorkers(serverConfig);
-  let backendResult: ProbeResult | null = null;
-  let backendNonJson = false;
+  const cacheKey = knownWorkers.map((w) => `${w.index}:${w.wsUrl}`).join('|') || 'none';
+  const now = Date.now();
+
+  if (!opts?.force) {
+    if (path1ProbeCache && path1ProbeCache.key === cacheKey && path1ProbeCache.expiresAt > now) {
+      return path1ProbeCache.result;
+    }
+    if (path1ProbeInFlight && path1ProbeInFlight.key === cacheKey) {
+      return path1ProbeInFlight.promise;
+    }
+  }
+
+  const run = async (): Promise<ProbeResult> => {
+    let backendResult: ProbeResult | null = null;
+    let backendNonJson = false;
 
   try {
     const res = await fetchWithTimeout(
@@ -239,13 +258,32 @@ export async function probePath1Workers(
     };
   }
 
-  return {
-    ok: false,
-    error:
-      mergedWorkers.length > 1
-        ? 'Semua Worker bawaan Jalur 1 tidak dapat dihubungi.'
-        : mergedWorkers[0]?.error || backendResult?.error || 'Gagal menghubungi Cloudflare Worker.',
-    workers: mergedWorkers,
-    checkedAt: Date.now(),
+    return {
+      ok: false,
+      error:
+        mergedWorkers.length > 1
+          ? 'Semua Worker bawaan Jalur 1 tidak dapat dihubungi.'
+          : mergedWorkers[0]?.error || backendResult?.error || 'Gagal menghubungi Cloudflare Worker.',
+      workers: mergedWorkers,
+      checkedAt: Date.now(),
+    };
   };
+
+  const promise = run()
+    .then((result) => {
+      path1ProbeCache = {
+        key: cacheKey,
+        result,
+        expiresAt: Date.now() + (result.ok ? PATH1_PROBE_CACHE_TTL_MS : 5_000),
+      };
+      return result;
+    })
+    .finally(() => {
+      if (path1ProbeInFlight?.promise === promise) {
+        path1ProbeInFlight = null;
+      }
+    });
+
+  path1ProbeInFlight = { key: cacheKey, promise };
+  return promise;
 }

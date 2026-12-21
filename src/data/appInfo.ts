@@ -7,7 +7,7 @@ export const APP_DESCRIPTION =
  * Selaraskan nilai ini dengan field "version" di package.json dan README.md setiap kali merilis versi baru.
  * Mengikuti Semantic Versioning 2.0.0 (lihat bagian Standar Pemversian di README.md).
  */
-export const APP_VERSION = '1.0.0';
+export const APP_VERSION = '1.1.0';
 export const APP_RELEASE_DATE = '21 Desember 2026';
 
 export interface ProjectLink {
@@ -55,7 +55,7 @@ export const APP_LINKS = {
 } as const;
 
 export interface ReleaseNoteItem {
-  kind: 'Baru' | 'Perbaikan' | 'Keamanan' | 'Panduan';
+  kind: 'Baru' | 'Peningkatan' | 'Perbaikan' | 'Keamanan' | 'Panduan';
   text: string;
 }
 
@@ -67,6 +67,41 @@ export interface ReleaseNote {
 }
 
 export const RELEASE_NOTES: readonly ReleaseNote[] = [
+  {
+    version: '1.1.0',
+    date: '21 Des 2026',
+    title: 'Cek Mic LUFS, Penjadwalan, Riwayat Siaran & Deteksi Jaringan',
+    items: [
+      {
+        kind: 'Baru',
+        text: 'Cek Audio & Mic 5 detik sebelum siaran dengan meteran LUFS (est.), pilihan target volume (Radio -14, Podcast -16, Santai -18), serta rekomendasi penyesuaian Gain satu ketukan.',
+      },
+      {
+        kind: 'Baru',
+        text: 'Penjadwalan siaran: Auto-Timer berhenti hitung mundur (preset & kustom) dengan peringatan 1 menit sebelum berhenti, serta jadwal mulai siaran otomatis (HH:MM).',
+      },
+      {
+        kind: 'Baru',
+        text: 'Riwayat Log Siaran lokal (Lainnya → Riwayat) yang menyimpan sesi siaran di perangkat lengkap dengan ekspor CSV (aman UTF-8) dan TXT.',
+      },
+      {
+        kind: 'Baru',
+        text: 'Deteksi perpindahan jaringan otomatis (Wi-Fi ↔ Seluler / offline) untuk mempercepat sambung ulang dan langsung menguji ulang jalur siaran.',
+      },
+      {
+        kind: 'Peningkatan',
+        text: 'Layar konsol kini menampilkan durasi rekaman dan hitung mundur secara bersamaan beserta status jaringan, pengiriman judul lagu otomatis beralih ke jalur cadangan saat soket terkendala, tampilan opsi jalur relay dan tab ponsel dirapikan, cek mic lebih hemat baterai, serta penambahan unit test dasar.',
+      },
+      {
+        kind: 'Peningkatan',
+        text: 'Modal pemberitahuan versi terbaru dan catatan rilis kini muncul otomatis di halaman utama setelah selesai mengunduh dan menerapkan pembaruan aplikasi.',
+      },
+      {
+        kind: 'Perbaikan',
+        text: 'Ringkasan perbaikan gabungan fitur lama & baru: persistensi riwayat sesi serta akumulasi durasi/data saat putus atau sambung ulang, jadwal mulai otomatis saat status error, pengabaian sampel audio bisu saat cek mic, cache & pembatasan uji jalur relay, pembatasan percobaan autentikasi metadata SHOUTcast, pembatas frekuensi statistik Worker, dan penyempurnaan kecil keamanan serta tampilan.',
+      },
+    ],
+  },
   {
     version: '1.0.0',
     date: '21 Des 2026',
@@ -94,7 +129,7 @@ export const RELEASE_NOTES: readonly ReleaseNote[] = [
       },
       {
         kind: 'Keamanan',
-        text: 'Validasi alamat tujuan dan token relay, pembatasan percobaan kredensial metadata SHOUTcast agar tidak memicu blokir IP DNAS, serta ekspor/impor konfigurasi lengkap (JSON & .buttrc) dengan opsi enkripsi AES-256-GCM.',
+        text: 'Validasi alamat tujuan dan token relay serta ekspor/impor konfigurasi lengkap (JSON & .buttrc) dengan opsi enkripsi AES-256-GCM.',
       },
     ],
   },

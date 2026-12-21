@@ -2,7 +2,7 @@
 
 Aplikasi siaran radio (*broadcast*) berbasis web yang dirancang **mobile-first** dengan tema gelap. Cukup buka di browser—atau instal sebagai **PWA**—untuk mengudara ke server Icecast, SHOUTcast, Radio.co, maupun WebRTC WHIP lengkap dengan pengolahan audio DSP, perekaman lokal, dan jalur ganda Cloudflare Worker.
 
-- **Versi saat ini:** `1.0.0`
+- **Versi saat ini:** `1.1.0`
 - **Developer:** [AI Projek](https://www.aiprojek01.my.id/)
 - **Lisensi:** [GNU GPLv3](https://www.gnu.org/licenses/gpl-3.0.html)
 

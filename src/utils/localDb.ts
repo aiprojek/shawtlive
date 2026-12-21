@@ -1,6 +1,12 @@
 import Dexie, { type EntityTable } from 'dexie';
 import { buildWavBlob } from '../audio/wavEncoder';
-import { createDefaultConfig, type RecCodec, type SavedRecording, type ShawtConfig } from '../types/broadcast';
+import {
+  createDefaultConfig,
+  type BroadcastSessionRecord,
+  type RecCodec,
+  type SavedRecording,
+  type ShawtConfig,
+} from '../types/broadcast';
 import {
   clearLegacyConfig,
   loadLegacyConfigRaw,
@@ -89,6 +95,7 @@ class ShawtLiveDB extends Dexie {
   recording_drafts!: EntityTable<RecordingDraft, 'id'>;
   recording_draft_chunks!: EntityTable<RecordingDraftChunk, 'id'>;
   soundboard_pads!: EntityTable<SoundboardPadRecord, 'id'>;
+  broadcast_sessions!: EntityTable<BroadcastSessionRecord, 'id'>;
 
   constructor() {
     super(DB_NAME);
@@ -127,6 +134,16 @@ class ShawtLiveDB extends Dexie {
       recording_drafts: 'id, updatedAt',
       recording_draft_chunks: 'id, draftId, [draftId+index]',
       soundboard_pads: 'id',
+    });
+
+    this.version(3).stores({
+      recordings_meta: 'id, createdAt',
+      recordings_blobs: 'id',
+      app_config: 'key',
+      recording_drafts: 'id, updatedAt',
+      recording_draft_chunks: 'id, draftId, [draftId+index]',
+      soundboard_pads: 'id',
+      broadcast_sessions: 'id, startedAt',
     });
 
     this.on('versionchange', () => {
@@ -455,6 +472,35 @@ export async function renameSoundboardPad(id: string, label: string): Promise<vo
 
 export async function deleteSoundboardPad(id: string): Promise<void> {
   await db.soundboard_pads.delete(id);
+}
+
+export async function saveBroadcastSession(session: BroadcastSessionRecord): Promise<void> {
+  try {
+    await db.broadcast_sessions.put(session);
+  } catch {
+    // ignore storage errors so stopping broadcast never fails
+  }
+}
+
+export async function listBroadcastSessions(limit = 200): Promise<BroadcastSessionRecord[]> {
+  try {
+    return await db.broadcast_sessions.orderBy('startedAt').reverse().limit(limit).toArray();
+  } catch {
+    try {
+      const rows = await db.broadcast_sessions.toArray();
+      return rows.sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0)).slice(0, limit);
+    } catch {
+      return [];
+    }
+  }
+}
+
+export async function deleteBroadcastSession(id: string): Promise<void> {
+  await db.broadcast_sessions.delete(id);
+}
+
+export async function clearBroadcastSessions(): Promise<void> {
+  await db.broadcast_sessions.clear();
 }
 
 export async function requestPersistentStorage(): Promise<boolean> {

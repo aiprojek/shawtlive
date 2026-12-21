@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   ChevronRight,
   Circle,
+  Clock,
+  Gauge,
   Loader2,
   Mic,
   MicOff,
@@ -15,6 +17,7 @@ import {
   Volume1,
   Volume2,
   VolumeX,
+  WifiOff,
 } from 'lucide-react';
 import { DEFAULT_PATH1_POLICY, resolveEffectiveStreamParams } from '../types/broadcast';
 import type {
@@ -25,8 +28,11 @@ import type {
   ServerProfile,
   ShawtConfig,
 } from '../types/broadcast';
+import { formatCountdown } from '../utils/broadcastHistory';
 import { formatBytes, formatDb, formatDuration, serverTypeLabel } from '../utils/config';
 import type { SoundboardPadMeta } from '../utils/localDb';
+import { BroadcastTimerPanel } from './BroadcastTimerPanel';
+import { MicCheckPanel } from './MicCheckPanel';
 import { SoundboardMiniStrip } from './SoundboardPanel';
 import { ConfirmBanner } from './ui/Controls';
 import { VuMeter } from './VuMeter';
@@ -73,6 +79,14 @@ export function BroadcastDeck({
   onTriggerSoundboardPad,
   healthWarning = null,
   onDraftSongChange,
+  autoStopMinutes = 0,
+  autoStopRemainingSec = null,
+  scheduledStartAt = null,
+  scheduledStartRemainingSec = null,
+  onSetAutoStopMinutes,
+  onSetScheduledStartAt,
+  networkLabel,
+  networkOnline = true,
 }: {
   config: ShawtConfig;
   activeServer: ServerProfile | null;
@@ -94,7 +108,7 @@ export function BroadcastDeck({
   currentRawSong?: string;
   meterRef: RefObject<MeterSnapshot>;
   reconnectCountdown: number | null;
-  onArmAudio: () => void;
+  onArmAudio: () => Promise<boolean> | void;
   onStartBroadcast: () => void;
   onStopBroadcast: () => void;
   onToggleRecord: () => void;
@@ -115,11 +129,21 @@ export function BroadcastDeck({
   onTriggerSoundboardPad?: (padId: string) => void;
   healthWarning?: string | null;
   onDraftSongChange?: (draft: string) => void;
+  autoStopMinutes?: number;
+  autoStopRemainingSec?: number | null;
+  scheduledStartAt?: number | null;
+  scheduledStartRemainingSec?: number | null;
+  onSetAutoStopMinutes?: (minutes: number) => void;
+  onSetScheduledStartAt?: (ts: number | null) => void;
+  networkLabel?: string;
+  networkOnline?: boolean;
 }) {
   const rawSongValue = currentRawSong ?? currentSong;
   const [songDraft, setSongDraft] = useState(rawSongValue);
   const [confirmStop, setConfirmStop] = useState(false);
   const [confirmRec, setConfirmRec] = useState(false);
+  const [showMicCheck, setShowMicCheck] = useState(false);
+  const [showTimerPanel, setShowTimerPanel] = useState(false);
 
   useEffect(() => {
     setSongDraft(rawSongValue);
@@ -235,14 +259,37 @@ export function BroadcastDeck({
             >
               {statusText}
             </span>
+            {!networkOnline && (
+              <span className="inline-flex items-center gap-1 text-[11px] text-[#FBBF24] whitespace-nowrap">
+                <WifiOff className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>Offline</span>
+              </span>
+            )}
+            {networkOnline && networkLabel && networkLabel !== 'Online' && (
+              <span className="hidden sm:inline text-[11px] text-[#6F7682] whitespace-nowrap">
+                · {networkLabel}
+              </span>
+            )}
           </div>
 
           {isRecording ? (
             <div className="flex items-center gap-1.5 text-xs font-medium text-[#FBBF24] font-mono-num whitespace-nowrap">
               <span className="h-2 w-2 rounded-full bg-[#F59E0B] shrink-0" aria-hidden="true" />
               <span>REC {formatDuration(recElapsedSec)}</span>
-              <span className="text-[#8B92A0]">· {formatBytes(recBytes)}</span>
+              {autoStopRemainingSec !== null ? (
+                <span className="text-[#FCA5A5]">· Sisa {formatCountdown(autoStopRemainingSec)}</span>
+              ) : (
+                <span className="text-[#8B92A0]">· {formatBytes(recBytes)}</span>
+              )}
             </div>
+          ) : autoStopRemainingSec !== null ? (
+            <span className="text-xs font-medium text-[#FCA5A5] font-mono-num whitespace-nowrap">
+              Sisa {formatCountdown(autoStopRemainingSec)}
+            </span>
+          ) : scheduledStartRemainingSec !== null ? (
+            <span className="text-xs font-medium text-[#FCD34D] font-mono-num whitespace-nowrap">
+              Mulai {formatCountdown(scheduledStartRemainingSec)}
+            </span>
           ) : (
             <span className="text-xs text-[#6F7682] font-mono-num whitespace-nowrap">
               {activeServer ? serverTypeLabel(activeServer.type) : 'Belum ada server'}
@@ -357,6 +404,74 @@ export function BroadcastDeck({
           armed={armed}
           muted={masterMuted}
           onArm={onArmAudio}
+        />
+      )}
+
+      {/* Pre-flight Mic/LUFS Check & Auto-Timer Quick Toggles */}
+      <div className="grid grid-cols-2 gap-2">
+        <button
+          type="button"
+          aria-expanded={showMicCheck}
+          onClick={() => {
+            setShowMicCheck((v) => !v);
+            setShowTimerPanel(false);
+          }}
+          className={`flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors whitespace-nowrap ${
+            showMicCheck
+              ? 'bg-[#1D2129] border-[#E5483F]/45 text-[#F9FAFB]'
+              : 'bg-[#16191F] border-white/[0.07] text-[#A1A7B3] hover:text-white'
+          }`}
+        >
+          <Gauge className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>Cek Mic &amp; LUFS</span>
+        </button>
+
+        <button
+          type="button"
+          aria-expanded={showTimerPanel}
+          onClick={() => {
+            setShowTimerPanel((v) => !v);
+            setShowMicCheck(false);
+          }}
+          className={`flex min-h-[38px] items-center justify-center gap-1.5 rounded-xl border px-3 text-xs font-medium transition-colors whitespace-nowrap ${
+            showTimerPanel || autoStopMinutes > 0 || scheduledStartAt !== null
+              ? 'bg-[#1D2129] border-[#F59E0B]/40 text-[#FDE68A]'
+              : 'bg-[#16191F] border-white/[0.07] text-[#A1A7B3] hover:text-white'
+          }`}
+        >
+          <Clock className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span className="font-mono-num">
+            {autoStopRemainingSec !== null
+              ? formatCountdown(autoStopRemainingSec)
+              : scheduledStartRemainingSec !== null
+                ? `Jadwal ${formatCountdown(scheduledStartRemainingSec)}`
+                : autoStopMinutes > 0
+                  ? `Timer ${autoStopMinutes}m`
+                  : 'Timer & Jadwal'}
+          </span>
+        </button>
+      </div>
+
+      {showMicCheck && (
+        <MicCheckPanel
+          meterRef={meterRef}
+          armed={armed}
+          muted={masterMuted}
+          currentGainDb={config.dsp.streamGainDb}
+          onArmAudio={onArmAudio}
+          onApplyGainDb={onChangeStreamGain}
+        />
+      )}
+
+      {showTimerPanel && onSetAutoStopMinutes && onSetScheduledStartAt && (
+        <BroadcastTimerPanel
+          autoStopMinutes={autoStopMinutes}
+          autoStopRemainingSec={autoStopRemainingSec}
+          scheduledStartAt={scheduledStartAt}
+          scheduledStartRemainingSec={scheduledStartRemainingSec}
+          isLive={isLive}
+          onSetAutoStopMinutes={onSetAutoStopMinutes}
+          onSetScheduledStartAt={onSetScheduledStartAt}
         />
       )}
 

@@ -18,6 +18,7 @@ import {
   triggerSilentPwaUpdateCheck,
 } from './hooks/usePWAInstall.ts';
 import { syncRouteSeo } from './utils/seo.ts';
+import { hasPendingUpdateModal } from './utils/updateNotice.ts';
 
 const LandingPage = lazy(() => import('./components/LandingPage.tsx'));
 
@@ -27,7 +28,13 @@ function isLandingPath(pathname: string): boolean {
 }
 
 function RootRouter() {
-  const [onLanding, setOnLanding] = useState(() => isLandingPath(window.location.pathname));
+  const [onLanding, setOnLanding] = useState(() => {
+    if (hasPendingUpdateModal() && isLandingPath(window.location.pathname)) {
+      window.history.replaceState({}, '', '/');
+      return false;
+    }
+    return isLandingPath(window.location.pathname);
+  });
 
   useEffect(() => {
     syncRouteSeo(onLanding);

@@ -19,26 +19,27 @@ function inspectMetadataResponse(protocol, status, bodyText) {
     if (status === 401 || status === 403) {
       return {
         ok: false,
+        fatal: true,
         reason: `Otentikasi pembaruan judul ditolak server (HTTP ${status}). Periksa password/username admin atau source.`,
       };
     }
-    return { ok: false, reason: `Server menolak pembaruan lagu (HTTP ${status}).` };
+    return { ok: false, fatal: false, reason: `Server menolak pembaruan lagu (HTTP ${status}).` };
   }
   if (protocol === 'shoutcast1' || protocol === 'shoutcast2') {
     const text = String(bodyText || '');
     if (
       /\b(invalid password|invalid administrator password|wrong password|unauthorized|not authorized|access denied)\b/i.test(text)
     ) {
-      return { ok: false, reason: 'Password admin/source SHOUTcast ditolak saat memperbarui judul lagu.' };
+      return { ok: false, fatal: true, reason: 'Password admin/source SHOUTcast ditolak saat memperbarui judul lagu.' };
     }
     if (/\b(stream not found|no such stream|invalid sid|unknown stream)\b/i.test(text)) {
-      return { ok: false, reason: 'Stream ID (SID) SHOUTcast tidak ditemukan atau belum aktif.' };
+      return { ok: false, fatal: true, reason: 'Stream ID (SID) SHOUTcast tidak ditemukan atau belum aktif.' };
     }
     if (/<form\b/i.test(text) && /type\s*=\s*["']?password["']?/i.test(text)) {
-      return { ok: false, reason: 'SHOUTcast meminta login admin (password ditolak untuk pembaruan judul).' };
+      return { ok: false, fatal: true, reason: 'SHOUTcast meminta login admin (password ditolak untuk pembaruan judul).' };
     }
   }
-  return { ok: true };
+  return { ok: true, fatal: false };
 }
 
 export async function onRequestPost({ request, env }) {
@@ -78,7 +79,8 @@ export async function onRequestPost({ request, env }) {
     });
   } else {
     const pass = cleanSecretValue(String(body.password ?? ''), 256);
-    const user = cleanHeaderValue(String(body.username || ''), 128);
+    const rawUser = cleanHeaderValue(String(body.username || ''), 128);
+    const user = rawUser && rawUser.toLowerCase() !== 'source' ? rawUser : '';
     const rawSid = Number(body.shoutcastSid ?? 1);
     const sid = Number.isInteger(rawSid) && rawSid >= 1 ? rawSid : 1;
     const encSong = encodeURIComponent(song);
@@ -89,23 +91,21 @@ export async function onRequestPost({ request, env }) {
         url: `${scheme}://${safeHost}:${port}/admin.cgi?pass=${encodeURIComponent(combined)}&sid=${sid}&mode=updinfo&song=${encSong}`,
         headers: { 'User-Agent': ua },
       });
-      candidates.push({
-        url: `${scheme}://${safeHost}:${port}/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
-        headers: { Authorization: `Basic ${toBase64(combined)}`, 'User-Agent': ua },
-      });
     }
     candidates.push({
       url: `${scheme}://${safeHost}:${port}/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
       headers: { 'User-Agent': ua },
     });
-    candidates.push({
-      url: `${scheme}://${safeHost}:${port}/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
-      headers: { Authorization: `Basic ${toBase64(`admin:${pass}`)}`, 'User-Agent': ua },
-    });
     if (body.protocol === 'shoutcast1' || sid === 1) {
       candidates.push({
         url: `${scheme}://${safeHost}:${port}/admin.cgi?mode=updinfo&pass=${encPass}&song=${encSong}`,
         headers: { 'User-Agent': ua },
+      });
+    } else if (body.protocol === 'shoutcast2' && user) {
+      const combined = `${user}:${pass}`;
+      candidates.push({
+        url: `${scheme}://${safeHost}:${port}/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
+        headers: { Authorization: `Basic ${toBase64(combined)}`, 'User-Agent': ua },
       });
     }
   }
@@ -129,6 +129,9 @@ export async function onRequestPost({ request, env }) {
       }
       lastStatus = result.status;
       lastError = check.reason || `Server menolak pembaruan lagu (HTTP ${result.status}).`;
+      if (check.fatal || result.status === 401 || result.status === 403 || (result.status >= 200 && result.status < 300)) {
+        break;
+      }
     } catch (err) {
       lastError = safePublicErrorMessage(err, 'Gagal memperbarui metadata lagu.');
     }

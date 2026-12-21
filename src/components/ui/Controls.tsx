@@ -160,7 +160,7 @@ export function SegmentedControl<T extends string>({
               const tabs = e.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
               tabs?.[nextIdx]?.focus();
             }}
-            className={`min-h-[44px] rounded-lg px-3.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#E5483F] ${
+            className={`min-h-[44px] rounded-lg px-2.5 sm:px-3.5 text-xs font-medium whitespace-nowrap shrink-0 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#E5483F] ${
               fullWidth ? 'flex-1' : ''
             } ${
               active

@@ -12,6 +12,14 @@ const LANDING_META = {
   path: '/landing',
 };
 
+function escapeHtmlAttr(value) {
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
 export function resolveSiteOrigin(request) {
   const url = new URL(request.url);
   return url.origin;
@@ -57,8 +65,9 @@ export async function renderSeoPage({ request, env, isLanding }) {
       })
       .on('head', {
         element(el) {
+          const safeCanonical = escapeHtmlAttr(canonicalUrl);
           el.append(
-            `<link rel="canonical" href="${canonicalUrl}" /><meta property="og:url" content="${canonicalUrl}" />`,
+            `<link rel="canonical" href="${safeCanonical}" /><meta property="og:url" content="${safeCanonical}" />`,
             { html: true },
           );
         },

@@ -2,7 +2,6 @@ import { useState, type FormEvent } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
-  ChevronDown,
   ExternalLink,
   GitBranch,
   Globe,
@@ -22,12 +21,13 @@ import {
   APP_VERSION,
   RELEASE_NOTES,
 } from '../data/appInfo';
-import type { ProjectLink, ReleaseNoteItem } from '../data/appInfo';
+import type { ProjectLink } from '../data/appInfo';
 import {
   sendAppOpenPing,
   submitFeedback,
   type TelemetryCategory,
 } from '../utils/telemetry';
+import { ReleaseNotesList } from './ReleaseNotes';
 import {
   FieldLabel,
   SectionHeading,
@@ -36,19 +36,6 @@ import {
   StudioTextarea,
   ToggleSwitch,
 } from './ui/Controls';
-
-function kindColor(kind: ReleaseNoteItem['kind']): string {
-  switch (kind) {
-    case 'Baru':
-      return 'text-[#4ADE80]';
-    case 'Keamanan':
-      return 'text-[#FCA5A5]';
-    case 'Perbaikan':
-      return 'text-[#FCD34D]';
-    case 'Panduan':
-      return 'text-[#93C5FD]';
-  }
-}
 
 function CommunityLinkRow({
   link,
@@ -139,7 +126,6 @@ export function AboutTab({
     applyUpdate,
   } = usePwaStatus();
   const [applyingUpdate, setApplyingUpdate] = useState(false);
-  const [openVersion, setOpenVersion] = useState<string | null>(RELEASE_NOTES[0]?.version ?? null);
   const [category, setCategory] = useState<TelemetryCategory>('Saran Fitur');
   const [subject, setSubject] = useState('');
   const [message, setMessage] = useState('');
@@ -304,66 +290,7 @@ export function AboutTab({
           description="Pilih versi di bawah untuk melihat rincian pembaruan."
         />
 
-        <div className="divide-y divide-white/[0.07] rounded-2xl border border-white/[0.08] bg-[#131518] overflow-hidden">
-          {RELEASE_NOTES.map((release, idx) => {
-            const isOpen = openVersion === release.version;
-            const isLatest = idx === 0;
-            const panelId = `release-panel-${release.version}`;
-            return (
-              <div key={release.version}>
-                <button
-                  type="button"
-                  aria-expanded={isOpen}
-                  aria-controls={panelId}
-                  onClick={() => setOpenVersion(isOpen ? null : release.version)}
-                  className="flex w-full min-h-[52px] items-center justify-between gap-3 px-4 py-3 text-left hover:bg-white/[0.03] transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[#E5483F]"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                      <span className="font-mono-num text-sm font-semibold text-[#F9FAFB]">
-                        v{release.version}
-                      </span>
-                      {isLatest && (
-                        <span className="text-[11px] font-semibold text-[#E5483F]">Terbaru</span>
-                      )}
-                    </div>
-                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-[#9CA3AF]">
-                      <span className="text-[#C7CCD6]">{release.title}</span>
-                      <span aria-hidden="true" className="text-[#6F7682]">·</span>
-                      <span className="font-mono-num text-[11px] text-[#8B92A0]">{release.date}</span>
-                    </div>
-                  </div>
-                  <ChevronDown
-                    className={`h-4 w-4 shrink-0 text-[#8B92A0] transition-transform duration-150 ${
-                      isOpen ? 'rotate-180 text-[#F3F4F6]' : ''
-                    }`}
-                    aria-hidden="true"
-                  />
-                </button>
-
-                {isOpen && (
-                  <div
-                    id={panelId}
-                    className="border-t border-white/[0.05] bg-[#101216] px-4 py-3.5 space-y-2.5"
-                  >
-                    <ul className="space-y-2 text-xs text-[#C7CCD6] leading-relaxed">
-                      {release.items.map((item, itemIdx) => (
-                        <li key={itemIdx} className="flex items-start gap-2.5">
-                          <span
-                            className={`w-[62px] shrink-0 font-semibold ${kindColor(item.kind)}`}
-                          >
-                            {item.kind}
-                          </span>
-                          <span className="min-w-0 flex-1">{item.text}</span>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
+        <ReleaseNotesList releases={RELEASE_NOTES} />
       </div>
 
       {/* Kirim Pesan & Masukan */}

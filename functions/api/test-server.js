@@ -42,7 +42,7 @@ export async function onRequestPost({ request, env }) {
     const res = await fetchTextLimited(url, {
       method: 'GET',
       timeoutMs: 5000,
-      redirect: 'manual',
+      redirect: 'error',
       discardBody: true,
     });
     const latencyMs = Date.now() - start;

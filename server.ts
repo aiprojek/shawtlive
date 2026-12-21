@@ -528,10 +528,6 @@ async function startServer() {
       }
       if (result.status >= 200 && result.status < 300 && parsed.ok) {
         const requiresAuth = Boolean(parsed.requiresAuth);
-        const workerVersion =
-          typeof parsed.workerVersion === 'string' && parsed.workerVersion.trim()
-            ? cleanHeaderValue(parsed.workerVersion, 24)
-            : undefined;
         const warning =
           typeof parsed.warning === 'string' && parsed.warning.trim()
             ? cleanHeaderValue(parsed.warning, 200)
@@ -540,7 +536,6 @@ async function startServer() {
           ok: true as const,
           mode: 'worker' as const,
           label: cleanHeaderValue(parsed.label, 80) || 'Cloudflare Worker',
-          ...(workerVersion ? { workerVersion } : {}),
           active: Number(parsed.active ?? 0),
           max: Number(parsed.max ?? 20),
           requiresAuth,
@@ -608,7 +603,6 @@ async function startServer() {
           ok: true,
           mode: 'worker',
           label: first.configuredLabel || first.label,
-          ...(first.workerVersion ? { workerVersion: first.workerVersion } : {}),
           active: totalActive,
           max: totalMax,
           requiresAuth: first.requiresAuth,

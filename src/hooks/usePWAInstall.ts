@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
+import { APP_VERSION } from '../data/appInfo';
+import { markPendingUpdateModal } from '../utils/updateNotice';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -290,6 +292,10 @@ export function usePwaStatus() {
     Boolean(navigator.serviceWorker.controller);
 
   const applyUpdate = useCallback(async () => {
+    markPendingUpdateModal(APP_VERSION);
+    if (typeof window !== 'undefined' && window.location.pathname !== '/') {
+      window.history.replaceState({}, '', '/');
+    }
     if (applyUpdateFn) {
       await applyUpdateFn(true);
       return;

@@ -48,7 +48,7 @@ export function LandingPage({ onOpenApp }: { onOpenApp: () => void }) {
       num: '01.',
       title: 'Multi-Protokol Siaran Langsung',
       span: 'lg:col-span-7',
-      body: 'Terhubung ke Icecast, SHOUTcast v1/v2, Radio.co, dan WebRTC WHIP (termasuk server TURN opsional). Kelola banyak profil server sekaligus lengkap dengan sambung ulang otomatis, pengiriman judul lagu, dan pemantauan jumlah pendengar.',
+      body: 'Terhubung ke Icecast, SHOUTcast v1/v2, Radio.co, dan WebRTC WHIP (termasuk server TURN opsional). Kelola banyak profil server lengkap dengan sambung ulang otomatis, deteksi perpindahan jaringan (Wi-Fi ↔ Seluler), jadwal mulai otomatis, timer berhenti hitung mundur, pengiriman judul lagu dengan jalur cadangan, dan pemantauan jumlah pendengar langsung lewat server maupun Worker.',
       meta: 'Icecast · SHOUTcast v1/v2 · Radio.co · WebRTC WHIP',
     },
     {
@@ -60,17 +60,17 @@ export function LandingPage({ onOpenApp }: { onOpenApp: () => void }) {
     },
     {
       num: '03.',
-      title: 'Studio Audio & DSP Real-Time',
+      title: 'Studio Audio, Cek Mic & DSP Real-Time',
       span: 'lg:col-span-5',
-      body: 'Input ganda dengan Web Deck antrean lagu dan kirim judul otomatis, Talkover/Auto-Ducking, Push-to-Talk, 6 pad soundboard, EQ 10 pita dengan preset kustom, high-pass, noise gate, kompresor, dan limiter.',
-      meta: 'Web Audio API · AudioWorklet · EQ 10 Pita',
+      body: 'Input ganda dengan Web Deck antrean lagu dan kirim judul otomatis, Cek Mic 5 detik dengan target volume LUFS (est.) & rekomendasi gain, Talkover/Auto-Ducking, Push-to-Talk, 6 pad soundboard, EQ 10 pita dengan preset kustom, peredam dengung 50/60 Hz (De-Hum), high-pass, noise gate, kompresor, dan limiter.',
+      meta: 'Web Audio API · LUFS Meter · EQ 10 Pita',
     },
     {
       num: '04.',
-      title: 'Rekaman Lokal, MIDI & Offline PWA',
+      title: 'Rekaman Lokal, Riwayat Log & Offline PWA',
       span: 'lg:col-span-7',
-      body: 'Rekam dalam format WAV, MP3 (Web Worker), atau WebM Opus dengan simpan bertahap dan pemulihan draf otomatis saat tab tertutup. Aplikasi bisa dipasang sebagai PWA dan dibuka penuh saat offline, lengkap dengan dukungan kontroler MIDI dan pintasan keyboard.',
-      meta: 'IndexedDB · WAV / MP3 / WebM · Web MIDI · PWA',
+      body: 'Rekam dalam format WAV, MP3 (Web Worker), atau WebM Opus dengan simpan bertahap dan pemulihan draf otomatis saat tab tertutup. Simpan riwayat log sesi siaran (durasi, judul lagu, puncak pendengar, reconnect) dan ekspor ke CSV/TXT. Aplikasi bisa dipasang sebagai PWA dan dibuka penuh saat offline, lengkap dengan dukungan kontroler MIDI dan pintasan keyboard.',
+      meta: 'IndexedDB · CSV / TXT · WAV / MP3 / WebM · PWA',
     },
   ];
 
@@ -82,13 +82,13 @@ export function LandingPage({ onOpenApp }: { onOpenApp: () => void }) {
     },
     {
       num: '02.',
-      title: 'Aktifkan audio & DSP',
-      desc: 'Pilih mikrofon atau input ganda, sesuaikan level pada VU Meter stereo, aktifkan preset EQ 10 pita, kompresor, limiter, atau pad soundboard.',
+      title: 'Uji mic & atur DSP',
+      desc: 'Lakukan Cek Mic 5 detik dengan meteran LUFS untuk menyesuaikan gain secara otomatis, lalu aktifkan preset EQ 10 pita, De-Hum, kompresor, atau limiter.',
     },
     {
       num: '03.',
-      title: 'Mulai siaran & rekam',
-      desc: 'Tekan Mulai Siaran dari ponsel atau desktop. Pantau durasi, latensi, dan pendengar sambil merekam cadangan lokal secara bersamaan.',
+      title: 'Mulai siaran & pantau riwayat',
+      desc: 'Tekan Mulai Siaran atau atur timer & jadwal mulai otomatis. Pantau durasi, latensi, jaringan, dan pendengar, lalu ekspor riwayat sesi ke CSV atau TXT.',
     },
   ];
 
@@ -96,9 +96,9 @@ export function LandingPage({ onOpenApp }: { onOpenApp: () => void }) {
     { label: 'Protokol Siaran', value: 'Icecast (PUT/SOURCE), SHOUTcast v1/v2, Radio.co, WebRTC WHIP' },
     { label: 'Codec Encoding', value: 'MP3 (Client Web Worker), Opus (WHIP), serta OGG/AAC/FLAC pada server relay FFmpeg' },
     { label: 'Format Rekaman Lokal', value: 'WAV PCM, MP3, WebM Opus dengan pemisah file otomatis & pemulihan draf' },
-    { label: 'Pengolahan DSP', value: 'EQ 10 pita (31 Hz–16 kHz) + preset kustom, High-Pass, Noise Gate, Kompresor, Limiter' },
-    { label: 'Kontrol Siaran', value: 'Web Deck antrean lagu, Talkover/Auto-Ducking, Push-to-Talk, 6 pad soundboard, MIDI' },
-    { label: 'Penyimpanan & Keamanan', value: 'IndexedDB lokal, ekspor/impor JSON & .buttrc terenkripsi, validasi alamat relay' },
+    { label: 'Pengolahan DSP', value: 'EQ 10 pita (31 Hz–16 kHz) + preset kustom, De-Hum 50/60 Hz, High-Pass, Noise Gate, Kompresor, Limiter, LUFS Meter & Cek Mic' },
+    { label: 'Kontrol & Otomasi', value: 'Timer berhenti & jadwal mulai otomatis, deteksi pindah Wi-Fi ↔ Seluler, Web Deck, Talkover, Push-to-Talk, 6 pad soundboard, MIDI' },
+    { label: 'Riwayat & Keamanan', value: 'Riwayat log siaran lokal (ekspor CSV/TXT), IndexedDB, ekspor/impor JSON & .buttrc terenkripsi, validasi alamat relay' },
     { label: 'Lisensi & Versi', value: `GNU GPLv3 · v${APP_VERSION} (${APP_RELEASE_DATE})` },
     { label: 'Pengembang', value: APP_LINKS.developer.name },
   ];

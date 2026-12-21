@@ -307,6 +307,30 @@ export interface SavedRecording {
   codec: RecCodec;
 }
 
+export interface BroadcastSessionSongEvent {
+  at: number;
+  title: string;
+}
+
+export type BroadcastStopReason = 'manual' | 'timer' | 'silence' | 'network' | 'error';
+
+export interface BroadcastSessionRecord {
+  id: string;
+  startedAt: number;
+  endedAt: number;
+  durationSec: number;
+  serverName: string;
+  protocol: ServerType;
+  bitrate: number;
+  peakListeners: number | null;
+  avgListeners: number | null;
+  listenerSamples: number;
+  songChanges: BroadcastSessionSongEvent[];
+  reconnectCount: number;
+  bytesSent: number;
+  stopReason: BroadcastStopReason;
+}
+
 export const EQ_BANDS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000] as const;
 
 export const EQ_BAND_LABELS = ['31', '62', '125', '250', '500', '1k', '2k', '4k', '8k', '16k'] as const;

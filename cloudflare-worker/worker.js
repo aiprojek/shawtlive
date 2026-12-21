@@ -11,7 +11,6 @@ import { connect } from 'cloudflare:sockets';
 const DEFAULT_LOCKED_PROFILE = true;
 const DEFAULT_MAX_CONNECTIONS = 20;
 const DEFAULT_WORKER_LABEL = 'Jalur Utama';
-const WORKER_SCRIPT_VERSION = '1.5';
 
 let activeSessions = 0;
 const activeByIp = new Map();
@@ -1094,6 +1093,8 @@ async function handleWebSocket(request, env, ctx) {
   let textWindowCount = 0;
   let metaWindowStart = Date.now();
   let metaWindowCount = 0;
+  let statsWindowStart = Date.now();
+  let statsWindowCount = 0;
   let rateWindowStart = Date.now();
   let rateWindowBytes = 0;
   let rateWindowFrames = 0;
@@ -1338,7 +1339,6 @@ async function handleWebSocket(request, env, ctx) {
         sendJson({
           type: 'pong',
           ts: msg.ts,
-          workerVersion: WORKER_SCRIPT_VERSION,
           active: activeNow,
           max: maxConnections,
           bytesSent,
@@ -1412,6 +1412,15 @@ async function handleWebSocket(request, env, ctx) {
       if (msg.type === 'stats') {
         const reqId = typeof msg.id === 'string' ? msg.id.slice(0, 64) : undefined;
         if (!ready || !activeConnectCfg) {
+          sendJson({ type: 'stats_result', id: reqId, ok: false, listeners: null });
+          return;
+        }
+        if (now - statsWindowStart >= 60_000) {
+          statsWindowStart = now;
+          statsWindowCount = 0;
+        }
+        statsWindowCount += 1;
+        if (statsWindowCount > 20) {
           sendJson({ type: 'stats_result', id: reqId, ok: false, listeners: null });
           return;
         }
@@ -1550,7 +1559,6 @@ async function handleWebSocket(request, env, ctx) {
           overLimitStreak = 0;
           sendJson({
             type: 'connected',
-            workerVersion: WORKER_SCRIPT_VERSION,
             active: slot && slot.mode === 'local' ? activeSessions : currentActive,
             max: maxConnections,
             label: env.WORKER_LABEL || DEFAULT_WORKER_LABEL,
@@ -1690,7 +1698,6 @@ export default {
         JSON.stringify({
           ok: true,
           service: 'shawtlive-worker',
-          workerVersion: WORKER_SCRIPT_VERSION,
           label: env.WORKER_LABEL || DEFAULT_WORKER_LABEL,
           active: slotStats.active,
           max: policy.maxConnections,

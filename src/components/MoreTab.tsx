@@ -2,6 +2,7 @@ import { useRef, useState } from 'react';
 import { Check, Copy, Download, Eye, EyeOff, Lock, RotateCcw, Trash2, Upload } from 'lucide-react';
 import { SCREEN_SCALE_OPTIONS } from '../types/broadcast';
 import type {
+  BroadcastSessionRecord,
   LogEntry,
   MidiAction,
   MidiSettings,
@@ -13,6 +14,7 @@ import { APP_NAME, APP_VERSION } from '../data/appInfo';
 import { triggerDownload } from '../utils/config';
 import { CONFIG_CRYPTO_MIN_PASSPHRASE } from '../utils/configCrypto';
 import { AboutTab } from './AboutTab';
+import { BroadcastHistoryPanel } from './BroadcastHistoryPanel';
 import { PWAInstallButton } from './PWAControls';
 import {
   ConfirmBanner,
@@ -25,7 +27,7 @@ import {
   ToggleSwitch,
 } from './ui/Controls';
 
-export type MoreSubTab = 'midi' | 'tls' | 'misc' | 'log' | 'about';
+export type MoreSubTab = 'midi' | 'tls' | 'misc' | 'history' | 'log' | 'about';
 
 const MIDI_ACTIONS: Array<{ action: MidiAction; label: string; kind: 'button' | 'fader' }> = [
   { action: 'toggleBroadcast', label: 'Mulai / Hentikan Siaran', kind: 'button' },
@@ -72,6 +74,9 @@ export function MoreTab({
   encryptedImportBusy = false,
   onUnlockEncryptedImport,
   onCancelEncryptedImport,
+  broadcastSessions = [],
+  onDeleteBroadcastSession,
+  onClearBroadcastSessions,
 }: {
   subTab: MoreSubTab;
   onSubTabChange: (t: MoreSubTab) => void;
@@ -102,6 +107,9 @@ export function MoreTab({
   encryptedImportBusy?: boolean;
   onUnlockEncryptedImport?: (passphrase: string) => void;
   onCancelEncryptedImport?: () => void;
+  broadcastSessions?: BroadcastSessionRecord[];
+  onDeleteBroadcastSession?: (id: string) => void;
+  onClearBroadcastSessions?: () => void;
 }) {
   const importRef = useRef<HTMLInputElement | null>(null);
   const caRef = useRef<HTMLInputElement | null>(null);
@@ -147,7 +155,8 @@ export function MoreTab({
         value={subTab}
         onChange={onSubTabChange}
         options={[
-          { value: 'misc', label: 'Tampilan & Config' },
+          { value: 'misc', label: 'Umum' },
+          { value: 'history', label: 'Riwayat' },
           { value: 'midi', label: 'MIDI' },
           { value: 'tls', label: 'TLS' },
           { value: 'log', label: 'Log' },
@@ -646,6 +655,14 @@ export function MoreTab({
             />
           </div>
         </div>
+      )}
+
+      {subTab === 'history' && (
+        <BroadcastHistoryPanel
+          sessions={broadcastSessions}
+          onDeleteSession={(id) => onDeleteBroadcastSession?.(id)}
+          onClearAll={() => onClearBroadcastSessions?.()}
+        />
       )}
 
       {subTab === 'log' && (

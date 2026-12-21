@@ -79,7 +79,7 @@ export function RelayTab({
   const personalWorkerCode = useMemo(() => buildPersonalWorkerCode(workerJsRaw), []);
 
   const runProbe = useCallback(
-    async (which: RelayPathChoice, shouldRefreshConfig = true) => {
+    async (which: RelayPathChoice, shouldRefreshConfig = true, force = false) => {
       if (!navigator.onLine) {
         const err: ProbeResult = {
           ok: false,
@@ -93,7 +93,7 @@ export function RelayTab({
       setProbing(which);
       try {
         if (which === 'path1') {
-          const result = await probePath1Workers(serverConfig);
+          const result = await probePath1Workers(serverConfig, { force });
           setProbe1(result);
           if (result.ok && result.max) {
             onPath1SlotDetected?.({ active: result.active ?? 0, max: result.max });
@@ -320,7 +320,7 @@ export function RelayTab({
 
             <button
               type="button"
-              onClick={() => runProbe('path1')}
+              onClick={() => runProbe('path1', true, true)}
               disabled={probing !== null}
               className="flex min-h-[44px] items-center gap-1.5 rounded-xl bg-[#22262E] border border-white/[0.08] px-3 text-xs font-medium text-[#E5E7EB] hover:bg-[#2A2F39] disabled:opacity-50 whitespace-nowrap shrink-0"
             >

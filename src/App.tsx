@@ -24,12 +24,17 @@ import {
   snoozeSupportPrompt,
   type SupportPromptSource,
 } from './components/SupportPromptModal';
+import { WhatsNewModal } from './components/WhatsNewModal';
 import { SegmentedControl } from './components/ui/Controls';
 import { useBroadcastGuards } from './hooks/useBroadcastGuards';
-import { APP_LINKS, APP_NAME, APP_VERSION } from './data/appInfo';
+import { useNetworkMonitor } from './hooks/useNetworkMonitor';
+import { APP_LINKS, APP_NAME, APP_VERSION, RELEASE_NOTES } from './data/appInfo';
+import { acknowledgeWhatsNewModal, shouldShowWhatsNewModal } from './utils/updateNotice';
 import { createDefaultConfig, DEFAULT_PATH1_POLICY } from './types/broadcast';
 import { fetchWithTimeout } from './utils/fetchWithTimeout';
 import type {
+  BroadcastSessionRecord,
+  BroadcastStopReason,
   ConnectionState,
   LogEntry,
   MeterSnapshot,
@@ -59,7 +64,9 @@ import {
   appendRecordingDraftChunk,
   assembleRecordingDraftBlob,
   clearAllRecordings,
+  clearBroadcastSessions,
   commitRecordingDraft,
+  deleteBroadcastSession,
   deleteRecording,
   deleteSoundboardPad,
   discardRecordingDraft,
@@ -67,12 +74,14 @@ import {
   getRecordingBlob,
   getSoundboardPadBlob,
   isQuotaExceededError,
+  listBroadcastSessions,
   listRecordings,
   listRecoverableDrafts,
   listSoundboardPads,
   loadConfigFromDb,
   renameRecording,
   renameSoundboardPad,
+  saveBroadcastSession,
   saveRecordingBlob,
   saveSoundboardPad,
   scheduleSaveConfig,
@@ -191,6 +200,7 @@ export default function App() {
   const [connectionsSub, setConnectionsSub] = useState<ConnectionsSubTab>('servers');
   const [audioSub, setAudioSub] = useState<'setup' | 'record'>('setup');
   const [moreSub, setMoreSub] = useState<MoreSubTab>('misc');
+  const [showWhatsNew, setShowWhatsNew] = useState(false);
 
   const [relayServerConfig, setRelayServerConfig] = useState<RelayServerConfig>(INITIAL_RELAY_CFG);
   const relayServerConfigRef = useRef(relayServerConfig);
@@ -242,9 +252,33 @@ export default function App() {
   const [activePathLabel, setActivePathLabel] = useState('');
   const [streamElapsedSec, setStreamElapsedSec] = useState(0);
   const [bytesSent, setBytesSent] = useState(0);
+  const bytesSentRef = useRef(0);
+  bytesSentRef.current = bytesSent;
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [listeners, setListeners] = useState<number | null>(null);
   const [reconnectCountdown, setReconnectCountdown] = useState<number | null>(null);
+  const [broadcastSessions, setBroadcastSessions] = useState<BroadcastSessionRecord[]>([]);
+  const activeSessionRef = useRef<{
+    id: string;
+    startedAt: number;
+    serverName: string;
+    protocol: BroadcastSessionRecord['protocol'];
+    bitrate: number;
+    peakListeners: number | null;
+    listenerSum: number;
+    listenerSamples: number;
+    songChanges: Array<{ at: number; title: string }>;
+    reconnectCount: number;
+    bytesPrior: number;
+  } | null>(null);
+  const [autoStopMinutes, setAutoStopMinutes] = useState<number>(0);
+  const autoStopEndsAtRef = useRef<number | null>(null);
+  const autoStopWarnedRef = useRef<boolean>(false);
+  const [autoStopRemainingSec, setAutoStopRemainingSec] = useState<number | null>(null);
+  const [scheduledStartAt, setScheduledStartAt] = useState<number | null>(null);
+  const scheduledStartAtRef = useRef<number | null>(null);
+  scheduledStartAtRef.current = scheduledStartAt;
+  const [scheduledStartRemainingSec, setScheduledStartRemainingSec] = useState<number | null>(null);
 
   const [isRecording, setIsRecording] = useState(false);
   const [recElapsedSec, setRecElapsedSec] = useState(0);
@@ -436,7 +470,7 @@ export default function App() {
     };
   }, [configLoaded]);
 
-  const refreshRelayConfig = useCallback(async () => {
+  const refreshRelayConfig = useCallback(async (forceProbe = false) => {
     try {
       const res = await fetchWithTimeout('/api/relay/config', {}, 8_000);
       const ct = (res.headers.get('content-type') || '').toLowerCase();
@@ -473,7 +507,7 @@ export default function App() {
             devWorkerRequiresAuth: Boolean(data.devWorkerRequiresAuth),
             devWorkers: data.devWorkers,
           };
-          void probePath1Workers(cfgForProbe)
+          void probePath1Workers(cfgForProbe, { force: forceProbe })
             .then((probeData) => {
               if (probeData.ok && typeof probeData.max === 'number' && probeData.max > 0) {
                 setRelayServerConfig((prev) => ({
@@ -526,17 +560,57 @@ export default function App() {
     setSoundboardPads(rows);
   }, []);
 
+  const refreshBroadcastSessions = useCallback(async () => {
+    const rows = await listBroadcastSessions();
+    setBroadcastSessions(rows);
+  }, []);
+
+  const persistActiveSession = useCallback(
+    (stopReason: BroadcastStopReason): number => {
+      const sessionSnap = activeSessionRef.current;
+      activeSessionRef.current = null;
+      if (!sessionSnap) return 0;
+      const endedAt = Date.now();
+      const durationSec = Math.max(0, (endedAt - sessionSnap.startedAt) / 1000);
+      if (durationSec >= 3) {
+        const record: BroadcastSessionRecord = {
+          id: sessionSnap.id,
+          startedAt: sessionSnap.startedAt,
+          endedAt,
+          durationSec,
+          serverName: sessionSnap.serverName,
+          protocol: sessionSnap.protocol,
+          bitrate: sessionSnap.bitrate,
+          peakListeners: sessionSnap.peakListeners,
+          avgListeners:
+            sessionSnap.listenerSamples > 0
+              ? sessionSnap.listenerSum / sessionSnap.listenerSamples
+              : null,
+          listenerSamples: sessionSnap.listenerSamples,
+          songChanges: sessionSnap.songChanges,
+          reconnectCount: sessionSnap.reconnectCount,
+          bytesSent: sessionSnap.bytesPrior + bytesSentRef.current,
+          stopReason,
+        };
+        void saveBroadcastSession(record).then(() => refreshBroadcastSessions());
+      }
+      return durationSec;
+    },
+    [refreshBroadcastSessions],
+  );
+
   useEffect(() => {
     refreshRelayConfig();
     refreshDevices();
     refreshRecordings();
     refreshDrafts();
     refreshSoundboard();
+    refreshBroadcastSessions();
     navigator.mediaDevices?.addEventListener?.('devicechange', refreshDevices);
     return () => {
       navigator.mediaDevices?.removeEventListener?.('devicechange', refreshDevices);
     };
-  }, [refreshDevices, refreshDrafts, refreshRecordings, refreshRelayConfig, refreshSoundboard]);
+  }, [refreshBroadcastSessions, refreshDevices, refreshDrafts, refreshRecordings, refreshRelayConfig, refreshSoundboard]);
 
   useEffect(() => {
     const onOfflineReady = () => {
@@ -556,7 +630,7 @@ export default function App() {
   }, [addLog, refreshRelayConfig, showToast]);
 
   const sendSongImmediate = useCallback(
-    async (rawTitle: string): Promise<boolean> => {
+    async (rawTitle: string): Promise<{ ok: boolean; authRejected?: boolean }> => {
       if (initialSongRetryTimerRef.current !== null) {
         clearTimeout(initialSongRetryTimerRef.current);
         initialSongRetryTimerRef.current = null;
@@ -564,7 +638,7 @@ export default function App() {
       const cfg = configRef.current;
       const srv = cfg.servers.find((s) => s.id === cfg.activeServerId);
       const formatted = `${cfg.stream.songPrefix}${rawTitle}${cfg.stream.songSuffix}`.trim();
-      if (!formatted) return false;
+      if (!formatted) return { ok: false };
       setCurrentRawSong(rawTitle.trim());
       quickSongDraftRef.current = rawTitle.trim();
       setCurrentSong(formatted);
@@ -574,26 +648,39 @@ export default function App() {
       });
       if (!srv || srv.type === 'whip' || !srv.host.trim() || !navigator.onLine) {
         addLog('info', `Judul lokal diperbarui: ${formatted}`);
-        return true;
+        return { ok: true };
       }
       if (connectionStateRef.current !== 'live') {
         addLog('info', `Judul "${formatted}" disiapkan dan akan dikirim otomatis saat On Air.`);
         showToast('Judul disiapkan untuk siaran');
-        return true;
+        return { ok: true };
       }
+
+      let lastErrMsg = '';
+      let isAuthRejection = false;
 
       if (engineRef.current?.canSendMetadataOverWs()) {
         const wsRes = await engineRef.current.sendMetadata(formatted);
         if (!wsRes.unsupported) {
           if (wsRes.ok) {
+            if (activeSessionRef.current) {
+              activeSessionRef.current.songChanges.push({ at: Date.now(), title: formatted });
+            }
             addLog('success', `Judul lagu terkirim lewat Worker: ${formatted}`);
             showToast('Judul lagu diperbarui');
-            return true;
+            return { ok: true };
           }
-          const wsErr = wsRes.error || 'Gagal memperbarui judul lagu lewat Worker.';
-          addLog('warn', wsErr);
-          showToast('Judul lagu gagal diperbarui di server');
-          return false;
+          lastErrMsg = wsRes.error || 'Gagal memperbarui judul lagu lewat Worker.';
+          isAuthRejection = Boolean(
+            wsRes.status === 401 ||
+              wsRes.status === 403 ||
+              /\b(password|otentikasi|stream id|sid|login)\b/i.test(lastErrMsg),
+          );
+          if (isAuthRejection) {
+            addLog('warn', lastErrMsg);
+            showToast('Judul lagu gagal diperbarui di server');
+            return { ok: false, authRejected: true };
+          }
         }
       }
 
@@ -612,9 +699,6 @@ export default function App() {
       };
       const payloadJson = JSON.stringify(payload);
 
-      let lastErrMsg = '';
-      let isAuthRejection = false;
-
       try {
         const res = await fetchWithTimeout(
           '/api/metadata',
@@ -629,11 +713,14 @@ export default function App() {
         if (ct.includes('application/json')) {
           const data = (await res.json()) as { ok?: boolean; status?: number; error?: string };
           if (data.ok) {
+            if (activeSessionRef.current) {
+              activeSessionRef.current.songChanges.push({ at: Date.now(), title: formatted });
+            }
             addLog('success', `Judul lagu terkirim: ${formatted}`);
             showToast('Judul lagu diperbarui');
-            return true;
+            return { ok: true };
           }
-          lastErrMsg = data.error || '';
+          lastErrMsg = data.error || lastErrMsg;
           isAuthRejection = Boolean(
             (data.status === 401 || data.status === 403) ||
               /\b(password|otentikasi|stream id|sid|login)\b/i.test(lastErrMsg),
@@ -693,13 +780,24 @@ export default function App() {
             );
             const ct = (wRes.headers.get('content-type') || '').toLowerCase();
             if (ct.includes('application/json')) {
-              const wData = (await wRes.json()) as { ok?: boolean; error?: string };
+              const wData = (await wRes.json()) as { ok?: boolean; status?: number; error?: string };
               if (wData.ok) {
+                if (activeSessionRef.current) {
+                  activeSessionRef.current.songChanges.push({ at: Date.now(), title: formatted });
+                }
                 addLog('success', `Judul lagu terkirim lewat Worker: ${formatted}`);
                 showToast('Judul lagu diperbarui');
-                return true;
+                return { ok: true };
               }
               if (wData.error) lastErrMsg = wData.error;
+              if (
+                wData.status === 401 ||
+                wData.status === 403 ||
+                /\b(password|otentikasi|stream id|sid|login)\b/i.test(lastErrMsg)
+              ) {
+                isAuthRejection = true;
+                break;
+              }
             }
           } catch {
             // lanjut target berikutnya
@@ -710,7 +808,7 @@ export default function App() {
       const finalMsg = lastErrMsg || 'Gagal menghubungi server untuk memperbarui judul lagu.';
       addLog('warn', finalMsg);
       showToast('Judul lagu gagal diperbarui di server');
-      return false;
+      return { ok: false, authRejected: isAuthRejection };
     },
     [addLog, showToast],
   );
@@ -763,6 +861,22 @@ export default function App() {
     dismissSupportPromptForever();
     setSupportPromptSource(null);
   }, []);
+
+  useEffect(() => {
+    if (shouldShowWhatsNewModal(APP_VERSION)) {
+      setShowWhatsNew(true);
+      setMobileTab('console');
+      window.scrollTo({ top: 0, behavior: 'auto' });
+    }
+  }, []);
+
+  const handleCloseWhatsNew = useCallback(() => {
+    acknowledgeWhatsNewModal(APP_VERSION);
+    setShowWhatsNew(false);
+  }, []);
+
+  const currentRelease =
+    RELEASE_NOTES.find((r) => r.version === APP_VERSION) ?? RELEASE_NOTES[0];
 
   const handleRecordFinalized = useCallback(
     async (
@@ -1153,11 +1267,15 @@ export default function App() {
     if (userStoppedRef.current || !cfg.stream.autoReconnect || !wasLiveRef.current) return;
     if (cfg.stream.maxReconnectAttempts > 0 && reconnectAttemptsRef.current >= cfg.stream.maxReconnectAttempts) {
       wasLiveRef.current = false;
+      persistActiveSession('network');
       addLog('error', 'Batas percobaan sambung ulang otomatis tercapai.');
       return;
     }
     clearReconnect();
     reconnectAttemptsRef.current += 1;
+    if (activeSessionRef.current) {
+      activeSessionRef.current.reconnectCount += 1;
+    }
     let remaining = Math.max(2, cfg.stream.reconnectDelaySec);
     setConnectionState('reconnecting');
     setReconnectCountdown(remaining);
@@ -1171,7 +1289,34 @@ export default function App() {
         setReconnectCountdown(remaining);
       }
     }, 1000);
-  }, [addLog, clearReconnect]);
+  }, [addLog, clearReconnect, persistActiveSession]);
+
+  const networkStatus = useNetworkMonitor({
+    onTransition: (tr) => {
+      const msg =
+        tr.toKind === 'offline'
+          ? 'Koneksi jaringan terputus (Offline).'
+          : tr.fromKind === 'offline'
+            ? `Jaringan kembali tersambung (${tr.toLabel}).`
+            : `Jaringan berpindah: ${tr.fromLabel} → ${tr.toLabel}.`;
+      addLog(tr.toKind === 'offline' ? 'warn' : 'info', msg);
+
+      if (connectionStateRef.current === 'live' || connectionStateRef.current === 'reconnecting') {
+        showToast(
+          tr.toKind === 'offline'
+            ? 'Koneksi terputus — menunggu jaringan kembali'
+            : `Jaringan berpindah ke ${tr.toLabel}`,
+        );
+        if (tr.toKind !== 'offline' && connectionStateRef.current === 'reconnecting' && !userStoppedRef.current) {
+          clearReconnect();
+          addLog('info', 'Jaringan aktif kembali — mencoba sambung ulang segera...');
+          void startBroadcastRef.current(true);
+        } else if (tr.toKind !== 'offline' && tr.fromKind !== 'unknown' && tr.fromKind !== tr.toKind) {
+          void refreshRelayConfig(true);
+        }
+      }
+    },
+  });
 
   const handleStartBroadcast = useCallback(async (isReconnect = false) => {
     if (startingBroadcastRef.current) return;
@@ -1227,7 +1372,35 @@ export default function App() {
         if (userStoppedRef.current) return;
         wasLiveRef.current = true;
         reconnectAttemptsRef.current = 0;
-        streamStartTsRef.current = Date.now();
+        const startedNow = Date.now();
+        streamStartTsRef.current = startedNow;
+        if (!isReconnect) {
+          if (activeSessionRef.current) {
+            persistActiveSession('network');
+          }
+          activeSessionRef.current = {
+            id: `sess-${startedNow}-${Math.random().toString(36).slice(2, 7)}`,
+            startedAt: startedNow,
+            serverName: srv.name || srv.host || 'Server Radio',
+            protocol: srv.type,
+            bitrate: srv.type === 'whip' ? cfg.encoding.whipBitrateKbps : cfg.encoding.bitrate,
+            peakListeners: null,
+            listenerSum: 0,
+            listenerSamples: 0,
+            songChanges: [],
+            reconnectCount: 0,
+            bytesPrior: 0,
+          };
+        } else if (activeSessionRef.current) {
+          activeSessionRef.current.bytesPrior += bytesSentRef.current;
+        }
+        setScheduledStartAt(null);
+        setScheduledStartRemainingSec(null);
+        if (autoStopMinutes > 0 && !isReconnect) {
+          autoStopEndsAtRef.current = startedNow + autoStopMinutes * 60_000;
+          autoStopWarnedRef.current = false;
+          setAutoStopRemainingSec(autoStopMinutes * 60);
+        }
         setStreamElapsedSec(0);
         setBytesSent(0);
         if (cfg.recording.autoStartOnConnect && !isRecordingRef.current) {
@@ -1245,8 +1418,8 @@ export default function App() {
           initialSongSyncTimerRef.current = window.setTimeout(() => {
             initialSongSyncTimerRef.current = null;
             if (connectionStateRef.current === 'live') {
-              void sendSongImmediate(pendingTitle).then((ok) => {
-                if (!ok && connectionStateRef.current === 'live') {
+              void sendSongImmediate(pendingTitle).then((res) => {
+                if (!res.ok && !res.authRejected && connectionStateRef.current === 'live') {
                   initialSongRetryTimerRef.current = window.setTimeout(() => {
                     initialSongRetryTimerRef.current = null;
                     if (connectionStateRef.current === 'live') {
@@ -1269,7 +1442,7 @@ export default function App() {
     } finally {
       startingBroadcastRef.current = false;
     }
-  }, [addLog, clearReconnect, ensureArmed, getEngine, refreshRelayConfig, relayServerConfig, sendSongImmediate, startRecordNow]);
+  }, [addLog, autoStopMinutes, clearReconnect, ensureArmed, getEngine, persistActiveSession, refreshRelayConfig, relayServerConfig, sendSongImmediate, startRecordNow]);
 
   startBroadcastRef.current = handleStartBroadcast;
 
@@ -1285,10 +1458,18 @@ export default function App() {
   }, [addLog, configLoaded, handleStartBroadcast, relayConfigLoaded]);
 
   const stopBroadcastInternal = useCallback(
-    async (automated: boolean) => {
+    async (automated: boolean, stopReason?: BroadcastStopReason) => {
       const wasLive = connectionStateRef.current === 'live' && streamStartTsRef.current > 0;
-      const broadcastDurationSec = wasLive ? (Date.now() - streamStartTsRef.current) / 1000 : 0;
+      const hadSession = activeSessionRef.current !== null;
       streamStartTsRef.current = 0;
+      autoStopEndsAtRef.current = null;
+      autoStopWarnedRef.current = false;
+      setAutoStopRemainingSec(null);
+
+      const reason: BroadcastStopReason =
+        stopReason ?? (automated ? 'silence' : wasLive ? 'manual' : 'network');
+      const broadcastDurationSec = hadSession ? persistActiveSession(reason) : 0;
+
       userStoppedRef.current = true;
       wasLiveRef.current = false;
       reconnectAttemptsRef.current = 0;
@@ -1324,10 +1505,51 @@ export default function App() {
       }
       refreshRelayConfig();
     },
-    [clearReconnect, getEngine, maybeTriggerSupportPrompt, refreshRelayConfig, stopRecordNow],
+    [clearReconnect, getEngine, maybeTriggerSupportPrompt, persistActiveSession, refreshRelayConfig, stopRecordNow],
   );
 
   const handleStopBroadcast = useCallback(() => stopBroadcastInternal(false), [stopBroadcastInternal]);
+
+  const handleSetAutoStopMinutes = useCallback(
+    (minutes: number) => {
+      const safe = Math.max(0, Math.min(720, Math.floor(minutes)));
+      setAutoStopMinutes(safe);
+      autoStopWarnedRef.current = false;
+      if (safe === 0) {
+        autoStopEndsAtRef.current = null;
+        setAutoStopRemainingSec(null);
+        return;
+      }
+      if (connectionStateRef.current === 'live') {
+        autoStopEndsAtRef.current = Date.now() + safe * 60_000;
+        setAutoStopRemainingSec(safe * 60);
+        addLog('info', `Timer berhenti otomatis diatur: ${safe} menit dari sekarang.`);
+        showToast(`Timer siaran aktif: ${safe} menit`);
+      }
+    },
+    [addLog, showToast],
+  );
+
+  const handleSetScheduledStartAt = useCallback(
+    (ts: number | null) => {
+      setScheduledStartAt(ts);
+      if (ts === null) {
+        setScheduledStartRemainingSec(null);
+        return;
+      }
+      const diff = Math.max(0, Math.ceil((ts - Date.now()) / 1000));
+      setScheduledStartRemainingSec(diff);
+      addLog(
+        'info',
+        `Siaran dijadwalkan mulai otomatis pukul ${new Date(ts).toLocaleTimeString('id-ID', {
+          hour: '2-digit',
+          minute: '2-digit',
+        })}.`,
+      );
+      showToast('Jadwal mulai otomatis disimpan');
+    },
+    [addLog, showToast],
+  );
 
   // Trigger auto-reconnect when connection drops unexpectedly after being live (including retry failures)
   const prevConnRef = useRef<ConnectionState>('idle');
@@ -1344,14 +1566,45 @@ export default function App() {
     prevConnRef.current = connectionState;
   }, [connectionState, scheduleReconnect]);
 
-  // Elapsed timers + automatic recording split & sync-to-full-hour
+  // Elapsed timers + auto-stop countdown + scheduled start + automatic recording split
   useEffect(() => {
     const id = window.setInterval(() => {
+      const now = Date.now();
       if (connectionStateRef.current === 'live' && streamStartTsRef.current > 0) {
-        setStreamElapsedSec((Date.now() - streamStartTsRef.current) / 1000);
+        setStreamElapsedSec((now - streamStartTsRef.current) / 1000);
+        if (autoStopEndsAtRef.current !== null) {
+          const remaining = Math.ceil((autoStopEndsAtRef.current - now) / 1000);
+          if (remaining <= 0) {
+            autoStopEndsAtRef.current = null;
+            setAutoStopRemainingSec(null);
+            addLog('info', 'Timer siaran selesai — menghentikan siaran otomatis.');
+            showToast('Timer selesai — siaran dihentikan');
+            void stopBroadcastInternal(true, 'timer');
+          } else {
+            setAutoStopRemainingSec(remaining);
+            if (remaining <= 60 && !autoStopWarnedRef.current) {
+              autoStopWarnedRef.current = true;
+              showToast('Siaran akan berhenti otomatis dalam 1 menit');
+            }
+          }
+        }
+      } else if (
+        scheduledStartAtRef.current !== null &&
+        (connectionStateRef.current === 'idle' || connectionStateRef.current === 'error')
+      ) {
+        const remaining = Math.ceil((scheduledStartAtRef.current - now) / 1000);
+        if (remaining <= 0) {
+          scheduledStartAtRef.current = null;
+          setScheduledStartAt(null);
+          setScheduledStartRemainingSec(null);
+          addLog('info', 'Jadwal siaran tercapai — memulai siaran otomatis.');
+          showToast('Memulai siaran terjadwal...');
+          void startBroadcastRef.current(false);
+        } else {
+          setScheduledStartRemainingSec(remaining);
+        }
       }
       if (isRecordingRef.current && recStartTsRef.current > 0) {
-        const now = Date.now();
         setRecElapsedSec((now - recStartTsRef.current) / 1000);
         const recCfg = configRef.current.recording;
         const currentHour = Math.floor(now / 3_600_000);
@@ -1370,7 +1623,7 @@ export default function App() {
       }
     }, 500);
     return () => clearInterval(id);
-  }, [handleSplitRecord]);
+  }, [addLog, handleSplitRecord, showToast, stopBroadcastInternal]);
 
   // Signal / silence automation (BUTT feature)
   useEffect(() => {
@@ -1496,6 +1749,15 @@ export default function App() {
           if (cancelled) return;
           if (wsRes.ok && typeof wsRes.listeners === 'number') {
             setListeners(wsRes.listeners);
+            const sess = activeSessionRef.current;
+            if (sess) {
+              sess.peakListeners =
+                sess.peakListeners === null
+                  ? wsRes.listeners
+                  : Math.max(sess.peakListeners, wsRes.listeners);
+              sess.listenerSum += wsRes.listeners;
+              sess.listenerSamples += 1;
+            }
             return;
           }
         }
@@ -1523,7 +1785,15 @@ export default function App() {
         const ct = (res.headers.get('content-type') || '').toLowerCase();
         if (res.ok && ct.includes('application/json')) {
           const data = (await res.json()) as { listeners: number | null };
-          setListeners(typeof data.listeners === 'number' ? data.listeners : null);
+          const val = typeof data.listeners === 'number' ? data.listeners : null;
+          setListeners(val);
+          if (val !== null && activeSessionRef.current) {
+            const sess = activeSessionRef.current;
+            sess.peakListeners =
+              sess.peakListeners === null ? val : Math.max(sess.peakListeners, val);
+            sess.listenerSum += val;
+            sess.listenerSamples += 1;
+          }
         }
       } catch {
         // leave unchanged
@@ -2575,6 +2845,16 @@ export default function App() {
           setPendingEncryptedImport(null);
           setEncryptedImportError(null);
         }}
+        broadcastSessions={broadcastSessions}
+        onDeleteBroadcastSession={(id) => {
+          void deleteBroadcastSession(id).then(() => refreshBroadcastSessions());
+        }}
+        onClearBroadcastSessions={() => {
+          void clearBroadcastSessions().then(() => {
+            setBroadcastSessions([]);
+            showToast('Riwayat siaran dibersihkan');
+          });
+        }}
       />
     );
   };
@@ -2629,6 +2909,14 @@ export default function App() {
       onDraftSongChange={(draft) => {
         quickSongDraftRef.current = draft;
       }}
+      autoStopMinutes={autoStopMinutes}
+      autoStopRemainingSec={autoStopRemainingSec}
+      scheduledStartAt={scheduledStartAt}
+      scheduledStartRemainingSec={scheduledStartRemainingSec}
+      onSetAutoStopMinutes={handleSetAutoStopMinutes}
+      onSetScheduledStartAt={handleSetScheduledStartAt}
+      networkLabel={networkStatus.label}
+      networkOnline={networkStatus.online}
     />
   );
 
@@ -2857,6 +3145,18 @@ export default function App() {
           onDismissForever={handleDismissSupportPromptForever}
           onOpenFeedback={() => {
             handleCloseSupportPrompt();
+            handleNavigate('more', 'about');
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          }}
+        />
+      )}
+
+      {showWhatsNew && currentRelease && (
+        <WhatsNewModal
+          release={currentRelease}
+          onClose={handleCloseWhatsNew}
+          onOpenAbout={() => {
+            handleCloseWhatsNew();
             handleNavigate('more', 'about');
             window.scrollTo({ top: 0, behavior: 'smooth' });
           }}
