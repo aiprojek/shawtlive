@@ -2,8 +2,7 @@
 
 Aplikasi siaran radio (*broadcast*) berbasis web yang dirancang **mobile-first** dengan tema gelap. Cukup buka di browser—atau instal sebagai **PWA**—untuk mengudara ke server Icecast, SHOUTcast, Radio.co, maupun WebRTC WHIP lengkap dengan pengolahan audio DSP, perekaman lokal, dan jalur ganda Cloudflare Worker.
 
-- **Versi saat ini:** `1.0.6`
-- **Kompatibilitas Worker:** `1.5`
+- **Versi saat ini:** `1.0.0`
 - **Developer:** [AI Projek](https://www.aiprojek01.my.id/)
 - **Lisensi:** [GNU GPLv3](https://www.gnu.org/licenses/gpl-3.0.html)
 
@@ -163,15 +162,11 @@ MAJOR.MINOR.PATCH[-prerelease]
 | **`PATCH`** | `1.0.1` | Perbaikan bug, pengerasan keamanan, peningkatan audio/performa, atau pembaruan panduan tanpa mengubah kompatibilitas. |
 | **Pra-rilis** *(opsional)* | `1.1.0-alpha.1`<br>`1.1.0-beta.1`<br>`1.1.0-rc.1` | Akhiran `-alpha.N` (uji internal), `-beta.N` (uji terbatas), atau `-rc.N` (kandidat final) sebelum rilis stabil. |
 
-### Kompatibilitas Cloudflare Worker
-Pembaruan yang mengubah skrip `cloudflare-worker/worker.js` selalu diberi penanda **`workerUpdated: true`** pada catatan rilis (dan menaikkan `WORKER_COMPAT_VERSION` bila diperlukan) agar pengelola Jalur 1 maupun pengguna Jalur 2 tahu kapan perlu melakukan deploy ulang Worker.
-
 ### Daftar Periksa Singkat Saat Rilis
 1. Perbarui field `version` di `package.json`.
 2. Perbarui `APP_VERSION`, `APP_RELEASE_DATE`, dan tambahkan entri baru di urutan paling atas `RELEASE_NOTES` pada `src/data/appInfo.ts`.
 3. Perbarui info versi di bagian atas `README.md`.
-4. Jika `cloudflare-worker/worker.js` berubah, set `workerUpdated: true` pada entri rilis dan sesuaikan `WORKER_COMPAT_VERSION` bila perlu.
-5. Untuk mengaktifkan tautan **GitHub** atau **Telegram** pada halaman **Tentang**, perbarui `url` dan `handle`, lalu ubah `draft: false` di `src/data/appInfo.ts`.
+4. Untuk mengaktifkan tautan **GitHub** atau **Telegram** pada halaman **Tentang**, perbarui `url` dan `handle`, lalu ubah `draft: false` di `src/data/appInfo.ts`.
 
 ---
 

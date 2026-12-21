@@ -178,6 +178,6 @@ ShawtLive mengikuti **Semantic Versioning 2.0.0** (`MAJOR.MINOR.PATCH`, opsional
 1. Perbarui `version` di `package.json`.
 2. Perbarui `APP_VERSION`, `APP_RELEASE_DATE`, dan tambahkan entri terbaru di urutan paling atas `RELEASE_NOTES` pada `src/data/appInfo.ts`.
 3. Perbarui nomor versi di bagian atas `README.md`.
-4. Jika `cloudflare-worker/worker.js` ikut berubah, naikkan `WORKER_COMPAT_VERSION` bila perlu dan set `workerUpdated: true` pada entri `RELEASE_NOTES` tersebut agar pengguna Jalur 1/2 tahu perlu deploy ulang Worker.
+4. Jika `cloudflare-worker/worker.js` ikut berubah, ingatkan pengelola Jalur 1 maupun pengguna Jalur 2 untuk memperbarui skrip Worker di Cloudflare.
 5. Untuk mengaktifkan tautan **GitHub** atau **Telegram** pada halaman **Tentang**, ganti `url`/`handle` lalu ubah `draft: false` di `src/data/appInfo.ts`.
 

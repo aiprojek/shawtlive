@@ -1,6 +1,6 @@
 {
   "name": "ShawtLive",
-  "description": "Aplikasi broadcast radio berbasis web mobile-first dengan pengolahan DSP, perekaman lokal, Web Audio API, WebRTC WHIP, dan jalur ganda Cloudflare Worker.",
+  "description": "Siaran radio web langsung ke Icecast, SHOUTcast, Radio.co & WebRTC WHIP dari browser atau ponsel. Lengkap dengan DSP, EQ 10 pita, rekam lokal & PWA offline.",
   "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

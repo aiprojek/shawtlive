@@ -21,7 +21,6 @@ import {
   APP_TAGLINE,
   APP_VERSION,
   RELEASE_NOTES,
-  WORKER_COMPAT_VERSION,
 } from '../data/appInfo';
 import type { ProjectLink, ReleaseNoteItem } from '../data/appInfo';
 import {
@@ -218,8 +217,6 @@ export function AboutTab({
               <span className="font-semibold text-[#F9FAFB]">v{APP_VERSION}</span>
               <span aria-hidden="true" className="text-[#6F7682]">·</span>
               <span className="text-[#9CA3AF]">{APP_RELEASE_DATE}</span>
-              <span aria-hidden="true" className="text-[#6F7682]">·</span>
-              <span className="text-[#9CA3AF]">Worker v{WORKER_COMPAT_VERSION}</span>
             </div>
           </div>
         </div>
@@ -329,12 +326,6 @@ export function AboutTab({
                       {isLatest && (
                         <span className="text-[11px] font-semibold text-[#E5483F]">Terbaru</span>
                       )}
-                      {release.workerUpdated && (
-                        <>
-                          <span aria-hidden="true" className="text-[#6F7682]">·</span>
-                          <span className="text-[11px] text-[#FCD34D]">Update Worker</span>
-                        </>
-                      )}
                     </div>
                     <div className="mt-0.5 flex flex-wrap items-center gap-x-2 text-xs text-[#9CA3AF]">
                       <span className="text-[#C7CCD6]">{release.title}</span>
@@ -367,11 +358,6 @@ export function AboutTab({
                         </li>
                       ))}
                     </ul>
-                    {release.workerUpdated && (
-                      <p className="border-t border-white/[0.06] pt-2 text-[11px] text-[#FCD34D]/90 leading-relaxed">
-                        Versi ini memperbarui skrip Cloudflare Worker. Disarankan deploy ulang Jalur 1 maupun Jalur 2 pribadi Anda.
-                      </p>
-                    )}
                   </div>
                 )}
               </div>

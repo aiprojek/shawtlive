@@ -2,6 +2,7 @@ import 'dotenv/config';
 import { spawn, execFileSync } from 'node:child_process';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
@@ -1391,6 +1392,33 @@ async function startServer() {
     });
   });
 
+  const resolveOrigin = (req: express.Request): string => {
+    const envOrigin = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
+    if (/^https?:\/\/[^\s"'<>]+$/i.test(envOrigin)) return envOrigin;
+    const host = (req.get('host') || `localhost:${PORT}`).replace(/[^a-zA-Z0-9.:-]/g, '');
+    const proto = req.protocol === 'https' ? 'https' : 'http';
+    return `${proto}://${host}`;
+  };
+
+  app.get('/robots.txt', (req, res) => {
+    const origin = resolveOrigin(req);
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(
+      `User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /ws/\nSitemap: ${origin}/sitemap.xml\n`,
+    );
+  });
+
+  app.get('/sitemap.xml', (req, res) => {
+    const origin = resolveOrigin(req);
+    const lastmod = '2026-12-21';
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(
+      `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url>\n    <loc>${origin}/</loc>\n    <lastmod>${lastmod}</lastmod>\n    <changefreq>weekly</changefreq>\n    <priority>1.0</priority>\n  </url>\n  <url>\n    <loc>${origin}/landing</loc>\n    <lastmod>${lastmod}</lastmod>\n    <changefreq>weekly</changefreq>\n    <priority>0.9</priority>\n  </url>\n</urlset>\n`,
+    );
+  });
+
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -1400,6 +1428,9 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
+    const indexHtmlPath = path.join(distDir, 'index.html');
+    const escapeHtmlAttr = (s: string) =>
+      s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     app.use(
       express.static(distDir, {
         index: false,
@@ -1422,9 +1453,59 @@ async function startServer() {
         },
       }),
     );
-    app.get('*', (_req, res) => {
+    app.get('*', (req, res) => {
       res.setHeader('Cache-Control', 'no-cache');
-      res.sendFile(path.join(distDir, 'index.html'));
+      const origin = resolveOrigin(req);
+      const isLanding = req.path.replace(/\/+$/, '') === '/landing';
+      const title = isLanding
+        ? 'ShawtLive — Studio Siaran Radio Online dari Browser & Ponsel'
+        : 'ShawtLive — Aplikasi Siaran Radio Web & Studio DSP';
+      const description = isLanding
+        ? 'Mulai siaran radio ke Icecast, SHOUTcast, Radio.co & WebRTC WHIP langsung dari browser. Dilengkapi DSP peredam dengung, EQ 10 pita, dan rekam lokal offline.'
+        : 'Siaran radio web langsung ke Icecast, SHOUTcast, Radio.co & WebRTC WHIP dari browser atau ponsel. Lengkap dengan DSP, EQ 10 pita, rekam lokal & PWA offline.';
+      const canonical = `${origin}${isLanding ? '/landing' : '/'}`;
+      const ogImage = `${origin}/og-image.png`;
+      try {
+        let html = fs.readFileSync(indexHtmlPath, 'utf8');
+        html = html
+          .replace(/<title>[\s\S]*?<\/title>/i, `<title>${escapeHtmlAttr(title)}</title>`)
+          .replace(
+            /(<meta\s+name="description"\s+content=")[^"]*(")/i,
+            `$1${escapeHtmlAttr(description)}$2`,
+          )
+          .replace(
+            /(<meta\s+property="og:title"\s+content=")[^"]*(")/i,
+            `$1${escapeHtmlAttr(title)}$2`,
+          )
+          .replace(
+            /(<meta\s+property="og:description"\s+content=")[^"]*(")/i,
+            `$1${escapeHtmlAttr(description)}$2`,
+          )
+          .replace(
+            /(<meta\s+property="og:image"\s+content=")[^"]*(")/i,
+            `$1${escapeHtmlAttr(ogImage)}$2`,
+          )
+          .replace(
+            /(<meta\s+name="twitter:title"\s+content=")[^"]*(")/i,
+            `$1${escapeHtmlAttr(title)}$2`,
+          )
+          .replace(
+            /(<meta\s+name="twitter:description"\s+content=")[^"]*(")/i,
+            `$1${escapeHtmlAttr(description)}$2`,
+          )
+          .replace(
+            /(<meta\s+name="twitter:image"\s+content=")[^"]*(")/i,
+            `$1${escapeHtmlAttr(ogImage)}$2`,
+          )
+          .replace(
+            '</head>',
+            `<link rel="canonical" href="${escapeHtmlAttr(canonical)}" /><meta property="og:url" content="${escapeHtmlAttr(canonical)}" /></head>`,
+          );
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.send(html);
+      } catch {
+        res.sendFile(indexHtmlPath);
+      }
     });
   }
 

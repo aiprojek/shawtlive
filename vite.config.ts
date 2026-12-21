@@ -24,7 +24,7 @@ export default defineConfig(() => {
           name: 'ShawtLive — Siaran Radio Web',
           short_name: 'ShawtLive',
           description:
-            'Aplikasi broadcast radio berbasis web mobile-first dengan pengolahan DSP, perekaman lokal, Web Audio API, WebRTC WHIP, dan jalur ganda Cloudflare Worker.',
+            'Siaran radio web langsung ke Icecast, SHOUTcast, Radio.co & WebRTC WHIP dari browser atau ponsel. Lengkap dengan DSP, EQ 10 pita, rekam lokal & PWA offline.',
           lang: 'id',
           theme_color: '#0B0C0E',
           background_color: '#0B0C0E',
@@ -58,13 +58,13 @@ export default defineConfig(() => {
           // Precache all app bundles, lazy chunks, encoder worker (lamejs), AudioWorklet,
           // self-hosted woff2 fonts, CSS, HTML, and icons into sw.js for complete offline launch.
           globPatterns: ['**/*.{js,mjs,css,html,ico,png,svg,woff2,wasm,webmanifest}'],
-          globIgnores: ['**/src/assets/images/**'],
+          globIgnores: ['**/src/assets/images/**', '**/og-image.png'],
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           cleanupOutdatedCaches: true,
           clientsClaim: false,
           skipWaiting: false,
           navigateFallback: '/index.html',
-          navigateFallbackDenylist: [/^\/api\//, /^\/ws\//],
+          navigateFallbackDenylist: [/^\/api\//, /^\/ws\//, /^\/robots\.txt$/, /^\/sitemap\.xml$/],
           runtimeCaching: [
             {
               urlPattern: ({ url, request }) =>

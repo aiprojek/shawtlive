@@ -2,9 +2,9 @@ import './index.css';
 import '@fontsource/ibm-plex-mono/latin-400.css';
 import '@fontsource/ibm-plex-mono/latin-500.css';
 import '@fontsource/ibm-plex-mono/latin-600.css';
-import '@fontsource/outfit/latin-500.css';
-import '@fontsource/outfit/latin-600.css';
-import '@fontsource/outfit/latin-700.css';
+import '@fontsource/ibm-plex-sans/latin-500.css';
+import '@fontsource/ibm-plex-sans/latin-600.css';
+import '@fontsource/ibm-plex-sans/latin-700.css';
 import '@fontsource/plus-jakarta-sans/latin-400.css';
 import '@fontsource/plus-jakarta-sans/latin-500.css';
 import '@fontsource/plus-jakarta-sans/latin-600.css';
@@ -20,6 +20,7 @@ import {
   setPwaRegistration,
   triggerSilentPwaUpdateCheck,
 } from './hooks/usePWAInstall.ts';
+import { syncRouteSeo } from './utils/seo.ts';
 
 const LandingPage = lazy(() => import('./components/LandingPage.tsx'));
 
@@ -30,6 +31,10 @@ function isLandingPath(pathname: string): boolean {
 
 function RootRouter() {
   const [onLanding, setOnLanding] = useState(() => isLandingPath(window.location.pathname));
+
+  useEffect(() => {
+    syncRouteSeo(onLanding);
+  }, [onLanding]);
 
   useEffect(() => {
     const sync = () => setOnLanding(isLandingPath(window.location.pathname));
