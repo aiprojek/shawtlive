@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { onRequestPost as metadataPost } from '../functions/api/metadata.js';
+import { onRequestPost as testServerPost } from '../functions/api/test-server.js';
 import { probePath1Workers } from '../src/utils/relayProbe.ts';
 
 async function withMockFetch(
@@ -155,6 +156,133 @@ describe('probePath1Workers fallback and cache', () => {
         await probePath1Workers(cfg, { force: true });
         assert.equal(backendCalls, 2);
         assert.equal(directCalls, 4);
+      },
+    );
+  });
+});
+
+describe('functions/api/test-server diagnostics and redirect safety', () => {
+  const makeTestRequest = (body: Record<string, unknown>) =>
+    new Request('http://localhost/api/test-server', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Origin: 'http://localhost',
+      },
+      body: JSON.stringify(body),
+    });
+
+  it('uses manual redirect mode and reports 302 HTTPS hint without following redirect', async () => {
+    let calls = 0;
+    let redirectMode: RequestRedirect | undefined;
+    await withMockFetch(
+      async (_input, init) => {
+        calls += 1;
+        redirectMode = init?.redirect;
+        return new Response(null, {
+          status: 302,
+          headers: { Location: 'https://radio.example.com:12512/status.xsl' },
+        });
+      },
+      async () => {
+        const res = await testServerPost({
+          request: makeTestRequest({
+            host: 'radio.example.com',
+            port: 12512,
+            protocol: 'icecast',
+            tls: false,
+          }),
+          env: {},
+        });
+        const json = (await res.json()) as { ok: boolean; redirected?: boolean; message?: string };
+        assert.equal(res.status, 200);
+        assert.equal(redirectMode, 'manual');
+        assert.equal(calls, 1);
+        assert.equal(json.ok, true);
+        assert.equal(json.redirected, true);
+        assert.match(json.message || '', /302 redirect/i);
+        assert.match(json.message || '', /aktifkan opsi SSL\/TLS/i);
+      },
+    );
+  });
+
+  it('classifies TLS and DNS errors without leaking raw internal messages', async () => {
+    await withMockFetch(
+      async () => {
+        throw new Error('TLS handshake failed secret-token-xyz');
+      },
+      async () => {
+        const res = await testServerPost({
+          request: makeTestRequest({
+            host: 'radio.example.com',
+            port: 12512,
+            protocol: 'icecast',
+            tls: false,
+          }),
+          env: {},
+        });
+        const json = (await res.json()) as { ok: boolean; error?: string };
+        assert.equal(json.ok, false);
+        assert.match(json.error || '', /SSL\/TLS/i);
+        assert.doesNotMatch(json.error || '', /secret-token-xyz/);
+      },
+    );
+
+    await withMockFetch(
+      async () => {
+        throw new Error('getaddrinfo ENOTFOUND internal.detail');
+      },
+      async () => {
+        const res = await testServerPost({
+          request: makeTestRequest({
+            host: 'radio.example.com',
+            port: 12512,
+            protocol: 'icecast',
+            tls: false,
+          }),
+          env: {},
+        });
+        const json = (await res.json()) as { ok: boolean; error?: string };
+        assert.equal(json.ok, false);
+        assert.match(json.error || '', /DNS/i);
+        assert.doesNotMatch(json.error || '', /internal\.detail/);
+      },
+    );
+  });
+
+  it('returns actionable Worker hint for unknown errors and blocks private targets', async () => {
+    let fetchCalled = false;
+    await withMockFetch(
+      async () => {
+        fetchCalled = true;
+        throw new Error('opaque internal error abc123');
+      },
+      async () => {
+        const blocked = await testServerPost({
+          request: makeTestRequest({
+            host: '127.0.0.1',
+            port: 12512,
+            protocol: 'icecast',
+            tls: false,
+          }),
+          env: {},
+        });
+        assert.equal(blocked.status, 400);
+        assert.equal(fetchCalled, false);
+
+        const unknown = await testServerPost({
+          request: makeTestRequest({
+            host: 'radio.example.com',
+            port: 12512,
+            protocol: 'icecast',
+            tls: false,
+          }),
+          env: {},
+        });
+        const json = (await unknown.json()) as { ok: boolean; error?: string };
+        assert.equal(json.ok, false);
+        assert.match(json.error || '', /Worker/i);
+        assert.doesNotMatch(json.error || '', /abc123/);
       },
     );
   });
