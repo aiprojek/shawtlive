@@ -13,6 +13,7 @@ import {
   isIcecastSuccessStatusLine,
   isRootMountpoint,
   normalizeMountpoint,
+  parseListenerCount,
   shouldFallbackIcecastPutToSource,
 } from '../src/server/icy.ts';
 
@@ -20,6 +21,7 @@ describe('src/server/icy helpers', () => {
   it('normalizes mountpoints safely', () => {
     assert.equal(normalizeMountpoint(''), '/stream');
     assert.equal(normalizeMountpoint('live'), '/live');
+    assert.equal(normalizeMountpoint('//live'), '/live');
     assert.equal(normalizeMountpoint('/radio show\r\n'), '/radioshow');
   });
 
@@ -96,6 +98,8 @@ describe('src/server/icy helpers', () => {
   it('detects root mountpoint "/" and parses final HTTP/ICY status lines safely', () => {
     assert.equal(isRootMountpoint('/'), true);
     assert.equal(isRootMountpoint(' / '), true);
+    assert.equal(isRootMountpoint('//'), true);
+    assert.equal(isRootMountpoint('///'), true);
     assert.equal(isRootMountpoint(''), false);
     assert.equal(isRootMountpoint('/stream'), false);
     assert.equal(isRootMountpoint('live'), false);
@@ -167,5 +171,19 @@ describe('src/server/icy helpers', () => {
     assert.equal(enc.bitrate, 128);
     assert.equal(enc.vorbisMinBitrate, 128);
     assert.equal(enc.vorbisMaxBitrate, 128);
+  });
+
+  it('matches exact mountpoint pathname and parses numeric string listener counts', () => {
+    const json = JSON.stringify({
+      icestats: {
+        source: [
+          { listenurl: 'http://host:8000/my/live', listeners: 99 },
+          { listenurl: 'http://host:8000/live', listeners: '7' },
+        ],
+      },
+    });
+    assert.equal(parseListenerCount('icecast', json, '/live'), 7);
+    assert.equal(parseListenerCount('icecast', json, '/missing'), null);
+    assert.equal(parseListenerCount('shoutcast2', '<SHOUTCASTSERVER><CURRENTLISTENERS>18</CURRENTLISTENERS></SHOUTCASTSERVER>'), 18);
   });
 });

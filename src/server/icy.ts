@@ -61,13 +61,14 @@ export function cleanSecretValue(raw: unknown, maxLen = 256): string {
 export function normalizeMountpoint(raw: unknown): string {
   const cleaned = cleanHeaderValue(raw, 200).replace(/\s+/g, '');
   if (!cleaned) return '/stream';
-  return cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
+  const collapsed = (cleaned.startsWith('/') ? cleaned : `/${cleaned}`).replace(/^\/+/, '/');
+  return collapsed;
 }
 
 export function isRootMountpoint(raw: unknown): boolean {
   const cleaned = cleanHeaderValue(raw, 200).replace(/\s+/g, '');
   if (!cleaned) return false;
-  const normalized = cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
+  const normalized = (cleaned.startsWith('/') ? cleaned : `/${cleaned}`).replace(/^\/+/, '/');
   return normalized === '/';
 }
 
@@ -533,6 +534,24 @@ export function inspectMetadataResponse(
   return { ok: true };
 }
 
+function toListenerInt(val: unknown): number | null {
+  if (typeof val === 'number' && Number.isFinite(val) && val >= 0) return Math.floor(val);
+  if (typeof val === 'string' && /^\d+$/.test(val.trim())) return Number.parseInt(val.trim(), 10);
+  return null;
+}
+
+function listenUrlMatchesMount(listenurl: unknown, targetMount: string): boolean {
+  const raw = String(listenurl ?? '').trim();
+  if (!raw) return false;
+  try {
+    const pathname = new URL(raw).pathname.replace(/^\/+/, '/');
+    return pathname === targetMount;
+  } catch {
+    const normalized = (raw.startsWith('/') ? raw : `/${raw}`).split(/[?#]/)[0].replace(/^\/+/, '/');
+    return normalized === targetMount;
+  }
+}
+
 export function parseListenerCount(
   protocol: ServerProtocol,
   text: string,
@@ -547,23 +566,28 @@ export function parseListenerCount(
       const data = JSON.parse(trimmed) as Record<string, unknown>;
       // AzuraCast style
       const listenersObj = data.listeners as Record<string, unknown> | undefined;
-      if (listenersObj && typeof listenersObj.current === 'number') {
-        return listenersObj.current;
+      if (listenersObj) {
+        const current = toListenerInt(listenersObj.current);
+        if (current !== null) return current;
       }
-      if (typeof data.listeners === 'number') return data.listeners;
+      const direct = toListenerInt(data.listeners);
+      if (direct !== null) return direct;
       // SHOUTcast JSON stats
-      if (typeof data.currentlisteners === 'number') return data.currentlisteners;
+      const scCurrent = toListenerInt(data.currentlisteners);
+      if (scCurrent !== null) return scCurrent;
       // Icecast icestats
       const icestats = data.icestats as Record<string, unknown> | undefined;
       if (icestats?.source) {
         const sources = Array.isArray(icestats.source) ? icestats.source : [icestats.source];
         const target = normalizeMountpoint(mountpoint);
-        const match = sources.find((s) => {
-          const listenurl = String((s as Record<string, unknown>)?.listenurl ?? '');
-          return listenurl.endsWith(target);
-        }) as Record<string, unknown> | undefined;
+        const match = sources.find((s) =>
+          listenUrlMatchesMount((s as Record<string, unknown>)?.listenurl, target),
+        ) as Record<string, unknown> | undefined;
         const picked = match ?? (sources.length === 1 ? (sources[0] as Record<string, unknown>) : undefined);
-        if (picked && typeof picked.listeners === 'number') return picked.listeners;
+        if (picked) {
+          const count = toListenerInt(picked.listeners);
+          if (count !== null) return count;
+        }
       }
     } catch {
       return null;

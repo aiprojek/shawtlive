@@ -321,18 +321,23 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
       let settled = false;
       let buffer = '';
       let scDrainTimer: ReturnType<typeof setTimeout> | null = null;
+      let settleTimer: ReturnType<typeof setTimeout> | null = null;
 
-      const clearDrainTimer = () => {
+      const clearTimers = () => {
         if (scDrainTimer !== null) {
           clearTimeout(scDrainTimer);
           scDrainTimer = null;
+        }
+        if (settleTimer !== null) {
+          clearTimeout(settleTimer);
+          settleTimer = null;
         }
       };
 
       const fail = (err: Error) => {
         if (settled) return;
         settled = true;
-        clearDrainTimer();
+        clearTimers();
         socket.removeAllListeners('data');
         socket.destroy();
         reject(err);
@@ -341,7 +346,7 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
       const retrySource = () => {
         if (settled) return;
         settled = true;
-        clearDrainTimer();
+        clearTimers();
         socket.removeAllListeners('data');
         socket.destroy();
         attempt('SOURCE', true).then(resolve, reject);
@@ -373,7 +378,7 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
       const succeed = () => {
         if (settled) return;
         settled = true;
-        clearDrainTimer();
+        clearTimers();
         socket.setTimeout(0);
         socket.removeAllListeners('data');
         socket.removeListener('error', onError);
@@ -406,6 +411,19 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
         socket.once('connect', onConnect);
       }
 
+      const evaluateIcecastBuffer = () => {
+        const finalLine = extractFinalHttpStatusLine(buffer);
+        if (isIcecastSuccessStatusLine(finalLine)) {
+          succeed();
+          return;
+        }
+        if (method === 'PUT' && !fallbackTried && shouldFallbackIcecastPutToSource(finalLine)) {
+          retrySource();
+          return;
+        }
+        fail(new Error(explainUpstreamError(cfg.protocol, buffer, { triedFallback: fallbackTried, method, tls: Boolean(cfg.tls) })));
+      };
+
       socket.on('data', (chunk: Buffer) => {
         buffer += chunk.toString('utf8');
         if (buffer.length > 8192) {
@@ -415,6 +433,10 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
         if (isShoutcast) {
           const hasEndHeaders = /\r\n\r\n|\n\n/.test(buffer);
           if (buffer.includes('OK2')) {
+            if (settleTimer !== null) {
+              clearTimeout(settleTimer);
+              settleTimer = null;
+            }
             if (hasEndHeaders) {
               socket.write(buildShoutcastHeaders(cfg), 'utf8');
               succeed();
@@ -435,21 +457,27 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
             (/invalid|unauthorized|already connected|already in use|full|denied|forbidden|error/i.test(buffer) && buffer.includes('\n'))
           ) {
             fail(new Error(explainUpstreamError(cfg.protocol, buffer)));
+            return;
+          }
+          if (buffer.includes('\n') && settleTimer === null) {
+            settleTimer = setTimeout(() => {
+              if (!settled && !buffer.includes('OK2')) {
+                fail(new Error(explainUpstreamError(cfg.protocol, buffer)));
+              }
+            }, 250);
           }
           return;
         }
 
         if (buffer.includes('\r\n\r\n') || buffer.includes('\n\n') || /^ICY\s+\d{3}[^\r\n]*\r?\n/i.test(buffer)) {
-          const finalLine = extractFinalHttpStatusLine(buffer);
-          if (isIcecastSuccessStatusLine(finalLine)) {
-            succeed();
-            return;
-          }
-          if (method === 'PUT' && !fallbackTried && shouldFallbackIcecastPutToSource(finalLine)) {
-            retrySource();
-            return;
-          }
-          fail(new Error(explainUpstreamError(cfg.protocol, buffer, { triedFallback: fallbackTried, method, tls: Boolean(cfg.tls) })));
+          evaluateIcecastBuffer();
+          return;
+        }
+        if (/^HTTP\/1\.\d\s+\d{3}[^\r\n]*\r?\n/i.test(buffer)) {
+          if (settleTimer !== null) clearTimeout(settleTimer);
+          settleTimer = setTimeout(() => {
+            if (!settled) evaluateIcecastBuffer();
+          }, 250);
         }
       });
     });

@@ -567,7 +567,7 @@ function mimeForCodec(codec) {
 
 function buildIcecastReq(cfg, method) {
   const mount = clean(cfg.mountpoint || '/stream').replace(/\s+/g, '');
-  const safeMount = mount.startsWith('/') ? mount : `/${mount}`;
+  const safeMount = (mount.startsWith('/') ? mount : `/${mount}`).replace(/^\/+/, '/');
   const user = clean(cfg.username || 'source', 128) || 'source';
   const pass = cleanSecret(cfg.password, 256);
   const info = cfg.streamInfo || {};
@@ -598,7 +598,7 @@ function buildIcecastReq(cfg, method) {
 function isRootWorkerMount(mountpoint) {
   const raw = clean(mountpoint || '', 200).replace(/\s+/g, '');
   if (!raw) return false;
-  const normalized = raw.startsWith('/') ? raw : `/${raw}`;
+  const normalized = (raw.startsWith('/') ? raw : `/${raw}`).replace(/^\/+/, '/');
   return normalized === '/';
 }
 
@@ -789,7 +789,23 @@ async function sendHttpMetadataOverSocket({
 function normalizeWorkerMount(mountpoint) {
   const raw = clean(mountpoint || '/stream', 128).replace(/\s+/g, '');
   if (!raw) return '/stream';
-  return raw.startsWith('/') ? raw : `/${raw}`;
+  return (raw.startsWith('/') ? raw : `/${raw}`).replace(/^\/+/, '/');
+}
+
+function toWorkerListenerInt(val) {
+  if (typeof val === 'number' && Number.isFinite(val) && val >= 0) return Math.floor(val);
+  if (typeof val === 'string' && /^\d+$/.test(val.trim())) return Number.parseInt(val.trim(), 10);
+  return null;
+}
+
+function workerListenUrlMatchesMount(listenurl, targetMount) {
+  const raw = String(listenurl ?? '').trim();
+  if (!raw) return false;
+  try {
+    return new URL(raw).pathname.replace(/^\/+/, '/') === targetMount;
+  } catch {
+    return (raw.startsWith('/') ? raw : `/${raw}`).split(/[?#]/)[0].replace(/^\/+/, '/') === targetMount;
+  }
 }
 
 function parseWorkerListenerCount(protocol, text, mountpoint) {
@@ -798,15 +814,23 @@ function parseWorkerListenerCount(protocol, text, mountpoint) {
   if (trimmed.startsWith('{')) {
     try {
       const data = JSON.parse(trimmed);
-      if (data.listeners && typeof data.listeners.current === 'number') return data.listeners.current;
-      if (typeof data.listeners === 'number') return data.listeners;
-      if (typeof data.currentlisteners === 'number') return data.currentlisteners;
+      if (data.listeners) {
+        const current = toWorkerListenerInt(data.listeners.current);
+        if (current !== null) return current;
+      }
+      const direct = toWorkerListenerInt(data.listeners);
+      if (direct !== null) return direct;
+      const scCurrent = toWorkerListenerInt(data.currentlisteners);
+      if (scCurrent !== null) return scCurrent;
       if (data.icestats?.source) {
         const sources = Array.isArray(data.icestats.source) ? data.icestats.source : [data.icestats.source];
         const target = normalizeWorkerMount(mountpoint);
-        const match = sources.find((s) => String(s?.listenurl ?? '').endsWith(target));
+        const match = sources.find((s) => workerListenUrlMatchesMount(s?.listenurl, target));
         const picked = match ?? (sources.length === 1 ? sources[0] : undefined);
-        if (picked && typeof picked.listeners === 'number') return picked.listeners;
+        if (picked) {
+          const count = toWorkerListenerInt(picked.listeners);
+          if (count !== null) return count;
+        }
       }
     } catch {
       return null;
@@ -1097,23 +1121,42 @@ async function readWithTimeout(reader, timeoutMs = 10000) {
   }
 }
 
-async function readHandshakeUntil(reader, decoder, predicate, timeoutMs = 10000, maxBytes = 8192) {
+async function readHandshakeUntil(reader, decoder, predicate, timeoutMs = 10000, maxBytes = 8192, settleOpts = null) {
   const deadline = Date.now() + timeoutMs;
   let buffer = '';
+  let nextRead = null;
   while (true) {
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
       throw new Error('Waktu jabat tangan (handshake) server habis.');
     }
-    const { value, done } = await readWithTimeout(reader, remaining);
+    const shouldSettle = Boolean(settleOpts?.predicate && settleOpts.predicate(buffer));
+    const currentRead = nextRead || reader.read();
+    nextRead = null;
+    let timer;
+    const waitMs = shouldSettle ? Math.min(remaining, settleOpts.delayMs || 250) : remaining;
+    const outcome = await Promise.race([
+      currentRead.then((res) => ({ kind: 'data', res })),
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ kind: shouldSettle ? 'settle' : 'timeout' }), waitMs);
+      }),
+    ]);
+    if (timer) clearTimeout(timer);
+    if (outcome.kind === 'settle') {
+      return { buffer, pendingRead: currentRead };
+    }
+    if (outcome.kind === 'timeout') {
+      throw new Error('Waktu jabat tangan (handshake) server habis.');
+    }
+    const { value, done } = outcome.res;
     if (value && value.byteLength > 0) {
       buffer += decoder.decode(value, { stream: !done });
       if (buffer.length > maxBytes) {
         throw new Error('Respons handshake server terlalu panjang.');
       }
-      if (predicate(buffer)) return buffer;
+      if (predicate(buffer)) return { buffer, pendingRead: null };
     }
-    if (done) return buffer;
+    if (done) return { buffer, pendingRead: null };
   }
 }
 
@@ -1308,20 +1351,23 @@ async function handleWebSocket(request, env, ctx) {
           ? `${user ? `${user}:${pass}` : pass}${sid > 1 ? `:#${sid}` : ''}\r\n`
           : `${pass}\r\n`;
         await w.write(encoder.encode(line));
-        const resp = await readHandshakeUntil(
+        const scRead = await readHandshakeUntil(
           r,
           decoder,
           (buf) =>
             buf.includes('\r\n\r\n') ||
             buf.includes('\n\n') ||
-            /OK2|invalid|unauthorized|already connected|already in use|full|denied|forbidden|error/i.test(buf) && buf.includes('\n'),
+            (/OK2|invalid|unauthorized|already connected|already in use|full|denied|forbidden|error/i.test(buf) && buf.includes('\n')),
           10000,
           8192,
+          { predicate: (buf) => buf.includes('\n') && !buf.includes('OK2'), delayMs: 250 },
         );
+        const resp = scRead.buffer;
+        pendingRead = scRead.pendingRead;
         if (!resp.includes('OK2')) {
           throw publicError(explainShoutcastRejection(resp));
         }
-        if (!/\r\n\r\n|\n\n/.test(resp)) {
+        if (!/\r\n\r\n|\n\n/.test(resp) && !pendingRead) {
           let extra = '';
           const drainDeadline = Date.now() + 200;
           while (extra.length < 2048) {
@@ -1358,13 +1404,16 @@ async function handleWebSocket(request, env, ctx) {
         let resp = '';
         let readErr = null;
         try {
-          resp = await readHandshakeUntil(
+          const iceRead = await readHandshakeUntil(
             r,
             decoder,
             (buf) => buf.includes('\r\n\r\n') || buf.includes('\n\n') || /^ICY\s+\d{3}[^\r\n]*\r?\n/i.test(buf),
             method === 'PUT' ? 5000 : 10000,
             8192,
+            { predicate: (buf) => /^HTTP\/1\.\d\s+\d{3}[^\r\n]*\r?\n/i.test(buf), delayMs: 250 },
           );
+          resp = iceRead.buffer;
+          pendingRead = iceRead.pendingRead;
         } catch (err) {
           readErr = err;
         }

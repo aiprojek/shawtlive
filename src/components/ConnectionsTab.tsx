@@ -231,6 +231,14 @@ export function ConnectionsTab({
       setFormError('Masukkan nama host atau IP saja tanpa spasi maupun http:// / https://.');
       return;
     }
+    if (/[\\/?#]/.test(host)) {
+      setFormError('Alamat host tidak boleh mengandung path atau tanda "/". Masukkan mountpoint di kolom Mountpoint.');
+      return;
+    }
+    if (/^[^:\[\]]+:\d+$/.test(host)) {
+      setFormError('Pisahkan nomor port ke kolom Port, bukan di dalam Alamat host.');
+      return;
+    }
     const customStatsUrl = editingServer.customStatsUrl.trim();
     if (customStatsUrl) {
       try {

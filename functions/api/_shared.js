@@ -47,7 +47,7 @@ export function cleanSecretValue(raw, maxLen = 256) {
 export function normalizeMountpoint(raw) {
   const cleaned = cleanHeaderValue(raw, 200).replace(/\s+/g, '');
   if (!cleaned) return '/stream';
-  return cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
+  return (cleaned.startsWith('/') ? cleaned : `/${cleaned}`).replace(/^\/+/, '/');
 }
 
 export function formatHostForUrl(host) {
@@ -473,21 +473,45 @@ export function extractJsonPath(data, dotPath) {
   return '';
 }
 
+function toListenerInt(val) {
+  if (typeof val === 'number' && Number.isFinite(val) && val >= 0) return Math.floor(val);
+  if (typeof val === 'string' && /^\d+$/.test(val.trim())) return Number.parseInt(val.trim(), 10);
+  return null;
+}
+
+function listenUrlMatchesMount(listenurl, targetMount) {
+  const raw = String(listenurl ?? '').trim();
+  if (!raw) return false;
+  try {
+    return new URL(raw).pathname.replace(/^\/+/, '/') === targetMount;
+  } catch {
+    return (raw.startsWith('/') ? raw : `/${raw}`).split(/[?#]/)[0].replace(/^\/+/, '/') === targetMount;
+  }
+}
+
 export function parseListenerCount(protocol, text, mountpoint) {
   const trimmed = String(text || '').trim();
   if (!trimmed) return null;
   if (trimmed.startsWith('{')) {
     try {
       const data = JSON.parse(trimmed);
-      if (data.listeners && typeof data.listeners.current === 'number') return data.listeners.current;
-      if (typeof data.listeners === 'number') return data.listeners;
-      if (typeof data.currentlisteners === 'number') return data.currentlisteners;
+      if (data.listeners) {
+        const current = toListenerInt(data.listeners.current);
+        if (current !== null) return current;
+      }
+      const direct = toListenerInt(data.listeners);
+      if (direct !== null) return direct;
+      const scCurrent = toListenerInt(data.currentlisteners);
+      if (scCurrent !== null) return scCurrent;
       if (data.icestats?.source) {
         const sources = Array.isArray(data.icestats.source) ? data.icestats.source : [data.icestats.source];
         const target = normalizeMountpoint(mountpoint);
-        const match = sources.find((s) => String(s?.listenurl ?? '').endsWith(target));
+        const match = sources.find((s) => listenUrlMatchesMount(s?.listenurl, target));
         const picked = match ?? (sources.length === 1 ? sources[0] : undefined);
-        if (picked && typeof picked.listeners === 'number') return picked.listeners;
+        if (picked) {
+          const count = toListenerInt(picked.listeners);
+          if (count !== null) return count;
+        }
       }
     } catch {
       return null;
