@@ -129,6 +129,7 @@ export class ShawtAudioEngine {
   private ctx: AudioContext | null = null;
   private initialized = false;
   private workletLoaded = false;
+  private ctxSampleRateRetried = false;
 
   // Input nodes
   private primaryStream: MediaStream | null = null;
@@ -351,19 +352,80 @@ export class ShawtAudioEngine {
     }
   }
 
+  private isSampleRateMismatchError(err: unknown): boolean {
+    if (err && typeof err === 'object' && 'detectedMicSampleRate' in err) {
+      return true;
+    }
+    const msg = err instanceof Error ? err.message : String(err ?? '');
+    return /different sample[- ]rate|beda sample[- ]rate/i.test(msg);
+  }
+
+  private async resetContextForSampleRate(targetRate: number, config: ShawtConfig): Promise<void> {
+    if (this.primarySource) {
+      try { this.primarySource.disconnect(); } catch {}
+      this.primarySource = null;
+    }
+    if (this.primaryStream) {
+      this.primaryStream.getTracks().forEach((t) => t.stop());
+      this.primaryStream = null;
+    }
+    if (this.secondarySource) {
+      try { this.secondarySource.disconnect(); } catch {}
+      this.secondarySource = null;
+    }
+    if (this.secondaryStream) {
+      this.secondaryStream.getTracks().forEach((t) => {
+        t.onended = null;
+        t.stop();
+      });
+      this.secondaryStream = null;
+    }
+    if (this.secondaryOsc) {
+      try { this.secondaryOsc.stop(); this.secondaryOsc.disconnect(); } catch {}
+      this.secondaryOsc = null;
+    }
+    if (this.monitorAudioEl) {
+      this.monitorAudioEl.srcObject = null;
+    }
+    if (this.keepaliveAudioEl) {
+      this.keepaliveAudioEl.srcObject = null;
+    }
+    if (this.ctx && this.ctx.state !== 'closed') {
+      this.ctx.onstatechange = null;
+      await this.ctx.close().catch(() => {});
+    }
+    const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    try {
+      this.ctx = new AudioCtx({ latencyHint: 'interactive', sampleRate: targetRate });
+    } catch {
+      this.ctx = new AudioCtx({ latencyHint: 'interactive' });
+    }
+    this.ctx.onstatechange = () => {
+      if ((this.isStreaming || this.isRecording) && this.ctx && this.ctx.state === 'suspended') {
+        void this.ctx.resume().catch(() => {});
+      }
+    };
+    this.workletLoaded = false;
+    this.initialized = false;
+    if (this.ctx.state === 'suspended') {
+      await this.ctx.resume();
+    }
+    await this.ctx.audioWorklet.addModule('/worklets/shawt-processor.js');
+    this.workletLoaded = true;
+    this.buildGraph(config);
+    this.initialized = true;
+  }
+
   async ensureInitialized(config: ShawtConfig, requestMic = true): Promise<void> {
     if (!this.ctx || this.ctx.state === 'closed') {
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      try {
-        this.ctx = new AudioCtx({
-          latencyHint: 'interactive',
-          sampleRate: config.audio.sampleRate,
-        });
-      } catch {
-        this.ctx = new AudioCtx({ latencyHint: 'interactive' });
+      // Gunakan sample rate bawaan perangkat agar cocok dengan mikrofon di Firefox/Linux;
+      // encoderWorker melakukan resampling otomatis ke target bitrate/sample rate siaran.
+      this.ctx = new AudioCtx({ latencyHint: 'interactive' });
+      if (this.ctx.sampleRate !== config.audio.sampleRate) {
         this.callbacks.onLog(
           'info',
-          `Perangkat tidak mendukung ${config.audio.sampleRate} Hz secara langsung; menggunakan ${this.ctx.sampleRate} Hz bawaan perangkat.`,
+          `AudioContext berjalan di ${this.ctx.sampleRate} Hz bawaan perangkat (resampling otomatis ke ${config.audio.sampleRate} Hz saat siaran).`,
         );
       }
       this.ctx.onstatechange = () => {
@@ -393,7 +455,35 @@ export class ShawtAudioEngine {
     }
 
     if (requestMic && !this.primaryStream) {
-      await this.attachPrimaryMic(config.audio);
+      try {
+        await this.attachPrimaryMic(config.audio);
+      } catch (err) {
+        const mismatchRate =
+          err && typeof err === 'object' && 'detectedMicSampleRate' in err
+            ? Number((err as { detectedMicSampleRate?: unknown }).detectedMicSampleRate)
+            : 0;
+        if (
+          this.isSampleRateMismatchError(err) &&
+          !this.ctxSampleRateRetried &&
+          !this.isStreaming &&
+          !this.isRecording &&
+          !this.deckSource &&
+          Number.isFinite(mismatchRate) &&
+          mismatchRate >= 8000 &&
+          mismatchRate <= 192000 &&
+          mismatchRate !== this.ctx.sampleRate
+        ) {
+          this.ctxSampleRateRetried = true;
+          this.callbacks.onLog(
+            'info',
+            `Sample rate mikrofon (${mismatchRate} Hz) berbeda dari AudioContext (${this.ctx.sampleRate} Hz). Menyesuaikan AudioContext ke ${mismatchRate} Hz...`,
+          );
+          await this.resetContextForSampleRate(mismatchRate, config);
+          await this.attachPrimaryMic(config.audio);
+        } else {
+          throw err;
+        }
+      }
     }
 
     this.applyAudioSettings(config.audio);
@@ -603,15 +693,17 @@ export class ShawtAudioEngine {
       autoGainControl: Boolean(audio.autoGainControl),
       channelCount: { ideal: audio.channels },
     };
-    // Hindari paksaan sampleRate non-native saat WebRTC voice processing aktif
+    // Hindari paksaan sampleRate non-native saat WebRTC voice processing aktif;
+    // selain itu arahkan ke sample rate AudioContext aktif agar selaras di Firefox.
     if (!browserVoiceActive) {
-      constraints.sampleRate = { ideal: audio.sampleRate };
+      constraints.sampleRate = { ideal: this.ctx.sampleRate };
     }
     const hasSpecificDevice = Boolean(audio.primaryDeviceId && audio.primaryDeviceId !== 'default');
     if (hasSpecificDevice) {
       constraints.deviceId = { exact: audio.primaryDeviceId };
     }
 
+    let lastStream: MediaStream | null = null;
     try {
       let stream: MediaStream;
       try {
@@ -627,14 +719,19 @@ export class ShawtAudioEngine {
           throw innerErr;
         }
       }
+      lastStream = stream;
 
       if (attachGen !== this.micAttachGen || !this.ctx || this.ctx.state === 'closed' || !this.primaryGain) {
         stream.getTracks().forEach((t) => t.stop());
         return;
       }
 
-      this.primaryStream = stream;
       const tracks = stream.getAudioTracks();
+      const trackSettings = tracks[0]?.getSettings?.();
+      this.primarySource = this.ctx.createMediaStreamSource(stream);
+      this.primarySource.connect(this.primaryGain);
+
+      this.primaryStream = stream;
       tracks.forEach((track) => {
         track.onended = () => {
           if (this.primaryStream === stream && this.isStreaming) {
@@ -655,10 +752,7 @@ export class ShawtAudioEngine {
           }
         };
       });
-      this.primarySource = this.ctx.createMediaStreamSource(stream);
-      this.primarySource.connect(this.primaryGain);
 
-      const trackSettings = tracks[0]?.getSettings?.();
       const micSr = trackSettings?.sampleRate ?? this.ctx.sampleRate;
       const ecLabel = trackSettings?.echoCancellation ? 'On' : 'Off';
       const nsLabel = trackSettings?.noiseSuppression ? 'On' : 'Off';
@@ -668,7 +762,24 @@ export class ShawtAudioEngine {
         `Mikrofon utama aktif (${micSr} Hz · EC:${ecLabel} · NS:${nsLabel} · AGC:${agcLabel}).`,
       );
     } catch (err) {
+      if (lastStream && this.primaryStream !== lastStream) {
+        lastStream.getTracks().forEach((t) => t.stop());
+      }
       if (attachGen !== this.micAttachGen) return;
+      if (this.isSampleRateMismatchError(err)) {
+        const micSr = lastStream?.getAudioTracks?.()[0]?.getSettings?.()?.sampleRate;
+        const ctxSr = this.ctx?.sampleRate;
+        const detail =
+          micSr && ctxSr
+            ? `Sample rate mikrofon (${micSr} Hz) berbeda dengan AudioContext (${ctxSr} Hz).`
+            : 'Sample rate mikrofon berbeda dengan AudioContext browser.';
+        const friendly = new Error(
+          `Tidak dapat mengakses mikrofon: ${detail} Browser ini belum mendukung penyambungan beda sample rate — samakan sample rate perangkat audio sistem atau gunakan Chrome/Edge.`,
+        ) as Error & { detectedMicSampleRate?: number };
+        if (micSr) friendly.detectedMicSampleRate = micSr;
+        this.callbacks.onLog('warn', friendly.message);
+        throw friendly;
+      }
       const msg = err instanceof Error ? err.message : 'Izin mikrofon ditolak.';
       this.callbacks.onLog('warn', `Mikrofon tidak dapat dibuka: ${msg}`);
       throw new Error(`Tidak dapat mengakses mikrofon: ${msg}`);
@@ -761,7 +872,15 @@ export class ShawtAudioEngine {
           this.secondarySource.connect(this.secondaryGain);
           this.callbacks.onLog('info', 'Input audio sekunder terhubung.');
         } catch (err) {
-          this.callbacks.onLog('warn', `Input sekunder gagal: ${err instanceof Error ? err.message : 'ditolak'}`);
+          stopSecStream();
+          if (this.isSampleRateMismatchError(err)) {
+            this.callbacks.onLog(
+              'warn',
+              `Input sekunder gagal: sample rate perangkat berbeda dengan AudioContext (${this.ctx?.sampleRate ?? '?'} Hz). Samakan sample rate sistem atau gunakan Chrome/Edge.`,
+            );
+          } else {
+            this.callbacks.onLog('warn', `Input sekunder gagal: ${err instanceof Error ? err.message : 'ditolak'}`);
+          }
         }
       }
     }
@@ -813,8 +932,23 @@ export class ShawtAudioEngine {
       });
       this.callbacks.onLog('success', 'Audio tab / sistem terhubung ke input sekunder.');
       return true;
-    } catch {
-      this.callbacks.onLog('warn', 'Pengambilan audio tab / sistem dibatalkan.');
+    } catch (err) {
+      if (this.secondaryStream && !this.secondarySource) {
+        this.secondaryStream.getTracks().forEach((t) => {
+          t.onended = null;
+          t.stop();
+        });
+        this.secondaryStream = null;
+        this.secondaryStreamKind = null;
+      }
+      if (this.isSampleRateMismatchError(err)) {
+        this.callbacks.onLog(
+          'warn',
+          `Audio tab / sistem gagal terhubung: sample rate berbeda dengan AudioContext (${this.ctx?.sampleRate ?? '?'} Hz). Samakan sample rate sistem atau gunakan Chrome/Edge.`,
+        );
+      } else {
+        this.callbacks.onLog('warn', 'Pengambilan audio tab / sistem dibatalkan.');
+      }
       return false;
     }
   }
@@ -2684,5 +2818,6 @@ export class ShawtAudioEngine {
     }
     this.ctx = null;
     this.initialized = false;
+    this.ctxSampleRateRetried = false;
   }
 }

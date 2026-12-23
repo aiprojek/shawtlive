@@ -343,21 +343,25 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
         reject(err);
       };
 
-      const retrySource = () => {
+      const retryAlternateMethod = () => {
         if (settled) return;
         settled = true;
         clearTimers();
         socket.removeAllListeners('data');
         socket.destroy();
-        attempt('SOURCE', true).then(resolve, reject);
+        attempt(method === 'PUT' ? 'SOURCE' : 'PUT', true).then(resolve, reject);
       };
 
       const onTimeout = () => {
-        if (!isShoutcast && method === 'PUT' && !fallbackTried) {
-          retrySource();
+        if (!isShoutcast && !fallbackTried) {
+          retryAlternateMethod();
           return;
         }
-        const modeNote = fallbackTried ? 'PUT → SOURCE' : method;
+        const modeNote = fallbackTried
+          ? method === 'PUT'
+            ? 'SOURCE → PUT'
+            : 'PUT → SOURCE'
+          : method;
         const tlsNote = cfg.tls ? 'TLS' : 'non-TLS';
         fail(
           new Error(
@@ -368,8 +372,8 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
         );
       };
       const onError = () => {
-        if (!isShoutcast && method === 'PUT' && !fallbackTried) {
-          retrySource();
+        if (!isShoutcast && !fallbackTried) {
+          retryAlternateMethod();
           return;
         }
         fail(new Error('Gagal terhubung ke server radio.'));
@@ -390,8 +394,8 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
       socket.once('error', onError);
       socket.once('close', () => {
         if (settled) return;
-        if (!isShoutcast && method === 'PUT' && !fallbackTried) {
-          retrySource();
+        if (!isShoutcast && !fallbackTried) {
+          retryAlternateMethod();
           return;
         }
         fail(new Error(explainUpstreamError(cfg.protocol, buffer, { triedFallback: fallbackTried, method, tls: Boolean(cfg.tls) })));
@@ -417,8 +421,8 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
           succeed();
           return;
         }
-        if (method === 'PUT' && !fallbackTried && shouldFallbackIcecastPutToSource(finalLine)) {
-          retrySource();
+        if (!fallbackTried && shouldFallbackIcecastPutToSource(finalLine)) {
+          retryAlternateMethod();
           return;
         }
         fail(new Error(explainUpstreamError(cfg.protocol, buffer, { triedFallback: fallbackTried, method, tls: Boolean(cfg.tls) })));

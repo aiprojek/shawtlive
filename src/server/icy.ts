@@ -130,6 +130,7 @@ export function buildIcecastHandshake(payload: ConnectPayload, method: 'PUT' | '
     lines.push('Expect: 100-continue');
   } else {
     lines.push(`SOURCE ${mount} HTTP/1.0`);
+    lines.push(`Host: ${formatHostForUrl(cleanHeaderValue(payload.host))}:${payload.port}`);
   }
 
   lines.push(`Authorization: Basic ${auth}`);
@@ -237,13 +238,15 @@ export function explainUpstreamError(
   }
   if (!statusLine) {
     const modeNote = context?.triedFallback
-      ? `PUT → SOURCE`
+      ? context?.method === 'PUT'
+        ? 'SOURCE → PUT'
+        : 'PUT → SOURCE'
       : context?.method || 'PUT/SOURCE';
     const tlsNote = context?.tls === true ? 'TLS' : context?.tls === false ? 'non-TLS' : 'TCP/TLS';
     if (protocol === 'radioco') {
       return `Radio.co menutup koneksi tanpa respons (${modeNote}, ${tlsNote}). Periksa SSL/TLS, port, jadwal Live Event, atau coba tipe SHOUTcast jika panel memakai kredensial DJ SHOUTcast.`;
     }
-    return `Server menutup koneksi tanpa respons (${modeNote}, ${tlsNote}). Periksa kecocokan SSL/TLS, port source/DJ (bukan port listener/panel), username ("source" vs username DJ), dan mountpoint selain "/".`;
+    return `Server menutup koneksi tanpa respons (${modeNote}, ${tlsNote}). Periksa kecocokan SSL/TLS, port source/DJ (bukan port listener/panel), username ("source" vs username DJ), mountpoint selain "/", atau coba tipe SHOUTcast bila server bukan Icecast murni.`;
   }
   return `Server menolak koneksi: ${statusLine}`;
 }

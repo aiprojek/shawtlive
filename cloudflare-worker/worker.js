@@ -579,6 +579,7 @@ function buildIcecastReq(cfg, method) {
     lines.push('Expect: 100-continue');
   } else {
     lines.push(`SOURCE ${safeMount} HTTP/1.0`);
+    lines.push(`Host: ${formatHostForUrl(clean(cfg.host))}:${cfg.port}`);
   }
   lines.push(`Authorization: Basic ${toBase64(`${user}:${pass}`)}`);
   lines.push('User-Agent: ShawtLive-Worker/1.0');
@@ -662,12 +663,16 @@ function explainIcecastRejection(cfg, statusLine, triedFallback, method) {
     return 'Mountpoint tidak ditemukan (404).';
   }
   if (!statusLine) {
-    const modeNote = triedFallback ? 'PUT → SOURCE' : method || 'PUT/SOURCE';
+    const modeNote = triedFallback
+      ? method === 'PUT'
+        ? 'SOURCE → PUT'
+        : 'PUT → SOURCE'
+      : method || 'PUT/SOURCE';
     const tlsNote = cfg.tls ? 'TLS' : 'non-TLS';
     if (cfg.protocol === 'radioco') {
       return `Radio.co menutup koneksi tanpa respons (${modeNote}, ${tlsNote}). Periksa SSL/TLS, port, jadwal Live Event, atau coba tipe SHOUTcast jika panel memakai kredensial DJ SHOUTcast.`;
     }
-    return `Server menutup koneksi tanpa respons (${modeNote}, ${tlsNote}). Periksa kecocokan SSL/TLS, port source/DJ (bukan port listener/panel), username ("source" vs username DJ), dan mountpoint selain "/".`;
+    return `Server menutup koneksi tanpa respons (${modeNote}, ${tlsNote}). Periksa kecocokan SSL/TLS, port source/DJ (bukan port listener/panel), username ("source" vs username DJ), mountpoint selain "/", atau coba tipe SHOUTcast bila server bukan Icecast murni.`;
   }
   return `Server menolak koneksi: ${statusLine}`;
 }
@@ -1400,6 +1405,7 @@ async function handleWebSocket(request, env, ctx) {
           throw publicError('Mountpoint "/" tidak valid untuk Icecast. Isi nama mountpoint dari panel server (misalnya /stream atau /live).');
         }
         const method = cfg.icecastMethod === 'SOURCE' ? 'SOURCE' : 'PUT';
+        const altMethod = method === 'PUT' ? 'SOURCE' : 'PUT';
         await w.write(encoder.encode(buildIcecastReq(cfg, method)));
         let resp = '';
         let readErr = null;
@@ -1418,15 +1424,19 @@ async function handleWebSocket(request, env, ctx) {
           readErr = err;
         }
         if (readErr) {
-          if (method === 'PUT' && !cfg._putFallbackTried) {
+          if (!cfg._methodFallbackTried) {
             try { await r.cancel(); } catch {}
             try { r.releaseLock(); } catch {}
             try { w.releaseLock(); } catch {}
             try { await socket.close(); } catch {}
-            return openUpstream({ ...cfg, icecastMethod: 'SOURCE', _putFallbackTried: true });
+            return openUpstream({ ...cfg, icecastMethod: altMethod, _methodFallbackTried: true });
           }
           if (/habis/i.test(String(readErr?.message || ''))) {
-            const modeNote = cfg._putFallbackTried ? 'PUT → SOURCE' : method;
+            const modeNote = cfg._methodFallbackTried
+              ? method === 'PUT'
+                ? 'SOURCE → PUT'
+                : 'PUT → SOURCE'
+              : method;
             const tlsNote = cfg.tls ? 'TLS' : 'non-TLS';
             throw publicError(`Waktu handshake server habis (${modeNote}, ${tlsNote}). Periksa SSL/TLS, port source/DJ, atau apakah host memblokir koneksi relay.`);
           }
@@ -1435,17 +1445,16 @@ async function handleWebSocket(request, env, ctx) {
         const finalLine = extractFinalHttpStatusLine(resp);
         if (!isIcecastSuccessStatusLine(finalLine)) {
           if (
-            method === 'PUT' &&
-            !cfg._putFallbackTried &&
+            !cfg._methodFallbackTried &&
             shouldFallbackIcecastPutToSource(finalLine)
           ) {
             try { await r.cancel(); } catch {}
             try { r.releaseLock(); } catch {}
             try { w.releaseLock(); } catch {}
             try { await socket.close(); } catch {}
-            return openUpstream({ ...cfg, icecastMethod: 'SOURCE', _putFallbackTried: true });
+            return openUpstream({ ...cfg, icecastMethod: altMethod, _methodFallbackTried: true });
           }
-          throw publicError(explainIcecastRejection(cfg, finalLine, Boolean(cfg._putFallbackTried), method));
+          throw publicError(explainIcecastRejection(cfg, finalLine, Boolean(cfg._methodFallbackTried), method));
         }
       }
     } catch (err) {

@@ -68,6 +68,7 @@ describe('src/server/icy helpers', () => {
 
     const src = buildIcecastHandshake(payload, 'SOURCE');
     assert.match(src, /^SOURCE \/live HTTP\/1\.0\r\n/);
+    assert.match(src, /Host: radio\.example\.com:8000\r\n/);
     assert.doesNotMatch(src, /Expect: 100-continue/);
   });
 
@@ -146,6 +147,10 @@ describe('src/server/icy helpers', () => {
     assert.match(
       explainUpstreamError('icecast', '', { triedFallback: true, method: 'SOURCE', tls: false }),
       /PUT → SOURCE.*non-TLS.*SSL\/TLS.*mountpoint/i,
+    );
+    assert.match(
+      explainUpstreamError('icecast', '', { triedFallback: true, method: 'PUT', tls: false }),
+      /SOURCE → PUT.*non-TLS.*SHOUTcast/i,
     );
     assert.match(
       explainUpstreamError('radioco', '', { triedFallback: true, method: 'SOURCE', tls: true }),
