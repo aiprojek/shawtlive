@@ -181,7 +181,10 @@ describe('functions/api/test-server diagnostics and redirect safety', () => {
         redirectMode = init?.redirect;
         return new Response(null, {
           status: 302,
-          headers: { Location: 'https://radio.example.com:12512/status.xsl' },
+          headers: {
+            Location: 'https://radio.example.com:12512/status.xsl',
+            Server: 'Icecast 2.4.4',
+          },
         });
       },
       async () => {
@@ -201,6 +204,7 @@ describe('functions/api/test-server diagnostics and redirect safety', () => {
         assert.equal(json.ok, true);
         assert.equal(json.redirected, true);
         assert.match(json.message || '', /302 redirect/i);
+        assert.match(json.message || '', /Server: Icecast 2\.4\.4/i);
         assert.match(json.message || '', /aktifkan opsi SSL\/TLS/i);
       },
     );

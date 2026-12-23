@@ -39,6 +39,17 @@ function classifyTestServerError(err, { basePort, tlsEnabled }) {
   );
 }
 
+function getSafeServerLabel(resHeaders) {
+  const raw = resHeaders?.get?.('server') || '';
+  if (!raw) return '';
+  const cleaned = raw.replace(/[^a-zA-Z0-9 ._\-/()]/g, '').trim().slice(0, 40);
+  if (!cleaned) return '';
+  if (!/(icecast|shoutcast|liquidsoap|azuracast|centova|nginx|apache|caddy|cloudflare|litespeed|openresty|haproxy|tomcat|jetty|cowboy|dnasp)/i.test(cleaned)) {
+    return '';
+  }
+  return cleaned;
+}
+
 function getRedirectHint(resHeaders, tlsEnabled) {
   const statusHint = [];
   const location = resHeaders?.get?.('location') || '';
@@ -94,7 +105,10 @@ export async function onRequestPost({ request, env }) {
     const latencyMs = Date.now() - start;
     const isRedirect = res.status >= 300 && res.status < 400;
     const redirectHint = isRedirect ? getRedirectHint(res.headers, tlsEnabled) : '';
-    const statusLabel = `${tlsEnabled ? 'HTTPS' : 'HTTP'} ${res.status}${isRedirect ? ' redirect' : ''}`;
+    const serverLabel = getSafeServerLabel(res.headers);
+    const statusParts = [`${tlsEnabled ? 'HTTPS' : 'HTTP'} ${res.status}${isRedirect ? ' redirect' : ''}`];
+    if (serverLabel) statusParts.push(`Server: ${serverLabel}`);
+    const statusLabel = statusParts.join(' · ');
 
     const baseMessage = isShoutcast
       ? `Port ${basePort} (${statusLabel}) dapat dijangkau. Port source ${sourcePort} diverifikasi saat siaran dimulai melalui Worker.`
