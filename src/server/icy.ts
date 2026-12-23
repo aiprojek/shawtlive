@@ -64,6 +64,37 @@ export function normalizeMountpoint(raw: unknown): string {
   return cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
 }
 
+export function isRootMountpoint(raw: unknown): boolean {
+  const cleaned = cleanHeaderValue(raw, 200).replace(/\s+/g, '');
+  if (!cleaned) return false;
+  const normalized = cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
+  return normalized === '/';
+}
+
+export function extractFinalHttpStatusLine(rawResponse: string): string {
+  const lines = String(rawResponse ?? '').split(/\r?\n/);
+  let lastHttpLine = '';
+  let firstNonEmpty = '';
+  for (const line of lines) {
+    const cleanLine = line.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 160);
+    if (!cleanLine) continue;
+    if (!firstNonEmpty) firstNonEmpty = cleanLine;
+    if (/^HTTP\/1\.\d\s+\d{3}\b/i.test(cleanLine)) {
+      lastHttpLine = cleanLine;
+    }
+  }
+  return lastHttpLine || firstNonEmpty;
+}
+
+export function shouldFallbackIcecastPutToSource(statusLine: string): boolean {
+  const cleanLine = String(statusLine ?? '').trim();
+  // Server menutup koneksi kosong atau membalas non-HTTP saat menerima PUT
+  if (!cleanLine) return true;
+  if (!/^HTTP\/1\.\d\s+\d{3}\b/i.test(cleanLine)) return true;
+  // Kode penolakan metode PUT (jangan retry pada 401/403/404 agar tidak memicu blokir)
+  return /^HTTP\/1\.\d\s+(400|405|501)\b/i.test(cleanLine);
+}
+
 export function codecMimeType(codec: AudioCodec): string {
   switch (codec) {
     case 'mp3':
@@ -148,25 +179,28 @@ export function buildShoutcastHeaders(payload: ConnectPayload): string {
 }
 
 export function explainUpstreamError(protocol: ServerProtocol, rawResponse: string): string {
-  const firstLine = (rawResponse.split(/\r?\n/)[0] ?? rawResponse)
-    .replace(/[\x00-\x1f\x7f]+/g, ' ')
-    .trim()
-    .slice(0, 160);
+  const statusLine = extractFinalHttpStatusLine(rawResponse);
   if (protocol === 'radioco') {
-    if (/401|403|invalid password|unauthorized/i.test(firstLine)) {
+    if (/401|403|invalid password|unauthorized/i.test(statusLine)) {
       return 'Radio.co menolak koneksi. Pastikan ada jadwal Live Event aktif saat ini dan password/DJ login sudah benar.';
     }
   }
-  if (/401|unauthorized|invalid password/i.test(firstLine)) {
+  if (/401|unauthorized|invalid password/i.test(statusLine)) {
     return 'Otentikasi ditolak (401). Periksa username, password source, atau mountpoint server.';
   }
-  if (/403/.test(firstLine)) {
+  if (/403/.test(statusLine)) {
     return 'Akses ditolak (403). Mountpoint mungkin sedang dipakai penyiar lain atau kredensial salah.';
   }
-  if (/404/.test(firstLine)) {
+  if (/404/.test(statusLine)) {
     return 'Mountpoint tidak ditemukan (404).';
   }
-  return firstLine ? `Server menolak koneksi: ${firstLine}` : 'Server menutup koneksi tanpa respons.';
+  if (!statusLine) {
+    if (protocol === 'icecast') {
+      return 'Server menolak koneksi: tanpa respons. Periksa metode Icecast (coba SOURCE), kecocokan SSL/TLS, mountpoint selain "/", dan pastikan port adalah port source/DJ.';
+    }
+    return 'Server menutup koneksi tanpa respons. Periksa kecocokan SSL/TLS, protokol, dan port server.';
+  }
+  return `Server menolak koneksi: ${statusLine}`;
 }
 
 const ALLOWED_SAMPLE_RATES = new Set([22050, 24000, 32000, 44100, 48000]);

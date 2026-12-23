@@ -595,6 +595,54 @@ function buildIcecastReq(cfg, method) {
   return `${lines.join('\r\n')}\r\n\r\n`;
 }
 
+function isRootWorkerMount(mountpoint) {
+  const raw = clean(mountpoint || '', 200).replace(/\s+/g, '');
+  if (!raw) return false;
+  const normalized = raw.startsWith('/') ? raw : `/${raw}`;
+  return normalized === '/';
+}
+
+function extractFinalHttpStatusLine(rawResponse) {
+  const lines = String(rawResponse ?? '').split(/\r?\n/);
+  let lastHttpLine = '';
+  let firstNonEmpty = '';
+  for (const line of lines) {
+    const cleanLine = cleanUpstreamText(line, 160);
+    if (!cleanLine) continue;
+    if (!firstNonEmpty) firstNonEmpty = cleanLine;
+    if (/^HTTP\/1\.\d\s+\d{3}\b/i.test(cleanLine)) {
+      lastHttpLine = cleanLine;
+    }
+  }
+  return lastHttpLine || firstNonEmpty;
+}
+
+function shouldFallbackIcecastPutToSource(statusLine) {
+  const s = String(statusLine || '').trim();
+  if (!s) return true;
+  if (!/^HTTP\/1\.\d\s+\d{3}\b/i.test(s)) return true;
+  return /^HTTP\/1\.\d\s+(400|405|501)\b/i.test(s);
+}
+
+function explainIcecastRejection(cfg, statusLine) {
+  if (cfg.protocol === 'radioco' && /401|403|invalid password|unauthorized/i.test(statusLine)) {
+    return 'Radio.co menolak koneksi. Pastikan jadwal Live Event aktif dan password benar.';
+  }
+  if (/401|unauthorized|invalid password/i.test(statusLine)) {
+    return 'Otentikasi ditolak (401). Periksa username, password source, atau mountpoint server.';
+  }
+  if (/403/.test(statusLine)) {
+    return 'Akses ditolak (403). Mountpoint mungkin sedang dipakai penyiar lain atau kredensial salah.';
+  }
+  if (/404/.test(statusLine)) {
+    return 'Mountpoint tidak ditemukan (404).';
+  }
+  if (!statusLine) {
+    return 'Server menolak koneksi: tanpa respons. Periksa metode Icecast (coba SOURCE), kecocokan SSL/TLS, mountpoint selain "/", dan pastikan port adalah port source/DJ.';
+  }
+  return `Server menolak koneksi: ${statusLine}`;
+}
+
 function buildShoutcastHeaders(cfg) {
   const info = cfg.streamInfo || {};
   const enc = cfg.encoding || {};
@@ -1261,28 +1309,49 @@ async function handleWebSocket(request, env, ctx) {
         }
         await w.write(encoder.encode(buildShoutcastHeaders(cfg)));
       } else {
+        if (isRootWorkerMount(cfg.mountpoint)) {
+          throw publicError('Mountpoint "/" tidak valid untuk Icecast. Isi nama mountpoint dari panel server (misalnya /stream atau /live).');
+        }
         const method = cfg.icecastMethod === 'SOURCE' ? 'SOURCE' : 'PUT';
         await w.write(encoder.encode(buildIcecastReq(cfg, method)));
-        const resp = await readHandshakeUntil(
-          r,
-          decoder,
-          (buf) => buf.includes('\r\n\r\n') || buf.includes('\n\n') || /^HTTP\/1\.\d\s+\d{3}[^\r\n]*\r?\n/.test(buf),
-          10000,
-          8192,
-        );
-        const firstLine = cleanUpstreamText(resp.split(/\r?\n/)[0] || '');
-        if (!/^HTTP\/1\.\d\s+(100|200)\b/.test(firstLine)) {
-          if (method === 'PUT' && /^HTTP\/1\.\d\s+(400|405|501)\b/.test(firstLine)) {
+        let resp = '';
+        let readErr = null;
+        try {
+          resp = await readHandshakeUntil(
+            r,
+            decoder,
+            (buf) => buf.includes('\r\n\r\n') || buf.includes('\n\n') || /^HTTP\/1\.\d\s+\d{3}[^\r\n]*\r?\n/.test(buf),
+            method === 'PUT' ? 7000 : 10000,
+            8192,
+          );
+        } catch (err) {
+          readErr = err;
+        }
+        if (readErr) {
+          const isTimeout = /habis/i.test(String(readErr?.message || ''));
+          if (method === 'PUT' && !cfg._putFallbackTried && !isTimeout) {
             try { await r.cancel(); } catch {}
             try { r.releaseLock(); } catch {}
             try { w.releaseLock(); } catch {}
             try { await socket.close(); } catch {}
-            return openUpstream({ ...cfg, icecastMethod: 'SOURCE' });
+            return openUpstream({ ...cfg, icecastMethod: 'SOURCE', _putFallbackTried: true });
           }
-          if (cfg.protocol === 'radioco' && /401|403/.test(firstLine)) {
-            throw publicError('Radio.co menolak koneksi. Pastikan jadwal Live Event aktif dan password benar.');
+          throw readErr;
+        }
+        const finalLine = extractFinalHttpStatusLine(resp);
+        if (!/^HTTP\/1\.\d\s+(100|200)\b/i.test(finalLine)) {
+          if (
+            method === 'PUT' &&
+            !cfg._putFallbackTried &&
+            shouldFallbackIcecastPutToSource(finalLine)
+          ) {
+            try { await r.cancel(); } catch {}
+            try { r.releaseLock(); } catch {}
+            try { w.releaseLock(); } catch {}
+            try { await socket.close(); } catch {}
+            return openUpstream({ ...cfg, icecastMethod: 'SOURCE', _putFallbackTried: true });
           }
-          throw publicError(`Server menolak koneksi: ${firstLine || 'tanpa respons'}`);
+          throw publicError(explainIcecastRejection(cfg, finalLine));
         }
       }
     } catch (err) {

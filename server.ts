@@ -19,9 +19,12 @@ import {
   clampEncoding,
   cleanHeaderValue,
   explainUpstreamError,
+  extractFinalHttpStatusLine,
   inspectMetadataResponse,
+  isRootMountpoint,
   normalizeMountpoint,
   parseListenerCount,
+  shouldFallbackIcecastPutToSource,
 } from './src/server/icy.ts';
 import type { ConnectPayload, ServerProtocol } from './src/server/icy.ts';
 import {
@@ -287,7 +290,11 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
   const targetPort = isShoutcast ? sanitizePort(basePort + 1) : basePort;
   const resolved = await resolvePublicHost(cfg.host);
 
-  const attempt = (method: 'PUT' | 'SOURCE'): Promise<net.Socket | tls.TLSSocket> =>
+  if (!isShoutcast && isRootMountpoint(cfg.mountpoint)) {
+    throw new Error('Mountpoint "/" tidak valid untuk Icecast. Isi nama mountpoint dari panel server (misalnya /stream atau /live).');
+  }
+
+  const attempt = (method: 'PUT' | 'SOURCE', fallbackTried = false): Promise<net.Socket | tls.TLSSocket> =>
     new Promise((resolve, reject) => {
       const safeCa = sanitizeCustomCa(cfg.customCa);
       const socket: net.Socket | tls.TLSSocket = cfg.tls
@@ -305,9 +312,10 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
           });
 
       socket.setNoDelay(true);
-      socket.setTimeout(10_000);
+      socket.setTimeout(method === 'PUT' && !isShoutcast ? 7_000 : 10_000);
 
       let settled = false;
+      let timedOut = false;
       let buffer = '';
 
       const fail = (err: Error) => {
@@ -318,7 +326,10 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
         reject(err);
       };
 
-      const onTimeout = () => fail(new Error('Waktu jabat tangan (handshake) server habis.'));
+      const onTimeout = () => {
+        timedOut = true;
+        fail(new Error('Waktu jabat tangan (handshake) server habis.'));
+      };
       const onError = () => fail(new Error('Gagal terhubung ke server radio.'));
 
       const succeed = () => {
@@ -334,7 +345,13 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
       socket.once('timeout', onTimeout);
       socket.once('error', onError);
       socket.once('close', () => {
-        if (!settled) fail(new Error('Server menutup koneksi sebelum menerima siaran.'));
+        if (settled) return;
+        if (!isShoutcast && method === 'PUT' && !fallbackTried && !timedOut) {
+          settled = true;
+          attempt('SOURCE', true).then(resolve, reject);
+          return;
+        }
+        fail(new Error(explainUpstreamError(cfg.protocol, buffer)));
       });
 
       const onConnect = () => {
@@ -370,15 +387,15 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
         }
 
         if (buffer.includes('\r\n\r\n') || buffer.includes('\n\n') || /^HTTP\/1\.\d\s+\d{3}[^\r\n]*\r?\n/.test(buffer)) {
-          const firstLine = buffer.split(/\r?\n/)[0] || '';
-          if (/^HTTP\/1\.\d\s+(100|200)\b/.test(firstLine)) {
+          const finalLine = extractFinalHttpStatusLine(buffer);
+          if (/^HTTP\/1\.\d\s+(100|200)\b/i.test(finalLine)) {
             succeed();
             return;
           }
-          if (method === 'PUT' && /^HTTP\/1\.\d\s+(400|405|501)\b/.test(firstLine)) {
+          if (method === 'PUT' && !fallbackTried && shouldFallbackIcecastPutToSource(finalLine)) {
             settled = true;
             socket.destroy();
-            attempt('SOURCE').then(resolve, reject);
+            attempt('SOURCE', true).then(resolve, reject);
             return;
           }
           fail(new Error(explainUpstreamError(cfg.protocol, buffer)));
@@ -674,7 +691,10 @@ async function startServer() {
         ok: true,
         latencyMs: Date.now() - start,
         testedPort: targetPort,
-        message: `Port ${targetPort} (${tlsEnabled ? 'TLS' : 'TCP'}) dapat dijangkau.`,
+        message:
+          protocol === 'icecast' || protocol === 'radioco'
+            ? `Port ${targetPort} (${tlsEnabled ? 'TLS' : 'TCP'}) dapat dijangkau. Username, password, mountpoint & metode PUT/SOURCE diverifikasi saat siaran dimulai.`
+            : `Port ${targetPort} (${tlsEnabled ? 'TLS' : 'TCP'}) dapat dijangkau.`,
       });
     } catch (err) {
       res.status(400).json({

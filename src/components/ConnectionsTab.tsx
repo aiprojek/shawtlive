@@ -249,6 +249,15 @@ export function ConnectionsTab({
       return;
     }
     const parsedSid = Math.max(1, Math.round(Number(sidDraft.trim()) || 1));
+    if (
+      (editingServer.type === 'icecast' || editingServer.type === 'radioco') &&
+      editingServer.mountpoint.replace(/\s+/g, '') === '/'
+    ) {
+      setFormError(
+        'Mountpoint tidak boleh hanya "/". Isi nama mountpoint dari panel server (misalnya /stream atau /live).',
+      );
+      return;
+    }
 
     const nextItem: ServerProfile = {
       ...editingServer,
@@ -710,9 +719,17 @@ export function ConnectionsTab({
                           <StudioInput
                             id="srv-mount"
                             value={editingServer.mountpoint}
-                            onChange={(e) => setEditingServer({ ...editingServer, mountpoint: e.target.value })}
+                            onChange={(e) => {
+                              setFormError(null);
+                              setEditingServer({ ...editingServer, mountpoint: e.target.value });
+                            }}
                             placeholder="/live"
                           />
+                          {editingServer.mountpoint.replace(/\s+/g, '') === '/' && (
+                            <p className="mt-1.5 text-[11px] leading-relaxed text-[#FCD34D]">
+                              Mountpoint &ldquo;/&rdquo; tidak valid untuk Icecast. Ganti sesuai mountpoint dari panel server (misalnya <span className="font-mono">/stream</span> atau <span className="font-mono">/live</span>).
+                            </p>
+                          )}
                         </div>
                         <div>
                           <FieldLabel htmlFor="srv-method" label="Metode protokol Icecast" />
@@ -729,6 +746,9 @@ export function ConnectionsTab({
                             <option value="PUT">PUT (Icecast 2.4+ · auto fallback)</option>
                             <option value="SOURCE">SOURCE (Icecast lama / kompatibel)</option>
                           </StudioSelect>
+                          <p className="mt-1.5 text-[11px] leading-relaxed text-[#8B92A0]">
+                            Otomatis beralih ke SOURCE bila PUT ditolak atau koneksi ditutup. Untuk Centova Cast / Icecast lama, pilih SOURCE.
+                          </p>
                         </div>
                       </>
                     )}

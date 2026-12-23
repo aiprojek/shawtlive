@@ -53,7 +53,7 @@ export async function onRequestPost({ request, env }) {
       testedPort: basePort,
       message: isShoutcast
         ? `Port ${basePort} (HTTP ${res.status}) dapat dijangkau. Port source ${sourcePort} diverifikasi saat siaran dimulai melalui Worker.`
-        : `Port ${basePort} (${tlsEnabled ? 'HTTPS' : 'HTTP'} ${res.status}) dapat dijangkau.`,
+        : `Port ${basePort} (${tlsEnabled ? 'HTTPS' : 'HTTP'} ${res.status}) dapat dijangkau. Username, password, mountpoint & metode PUT/SOURCE diverifikasi saat siaran dimulai.`,
     });
   } catch (err) {
     return jsonResponse(

@@ -7,7 +7,10 @@ import {
   cleanHeaderValue,
   codecMimeType,
   explainUpstreamError,
+  extractFinalHttpStatusLine,
+  isRootMountpoint,
   normalizeMountpoint,
+  shouldFallbackIcecastPutToSource,
 } from '../src/server/icy.ts';
 
 describe('src/server/icy helpers', () => {
@@ -85,10 +88,44 @@ describe('src/server/icy helpers', () => {
     assert.equal(buildShoutcastPasswordLine({ ...base, protocol: 'shoutcast1', username: 'dj1' }), 'pw\r\n');
   });
 
+  it('detects root mountpoint "/" and parses final HTTP status line safely', () => {
+    assert.equal(isRootMountpoint('/'), true);
+    assert.equal(isRootMountpoint(' / '), true);
+    assert.equal(isRootMountpoint(''), false);
+    assert.equal(isRootMountpoint('/stream'), false);
+    assert.equal(isRootMountpoint('live'), false);
+
+    assert.equal(
+      extractFinalHttpStatusLine('HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 401 Unauthorized\r\n\r\n'),
+      'HTTP/1.1 401 Unauthorized',
+    );
+    assert.equal(
+      extractFinalHttpStatusLine('HTTP/1.1 100 Continue\r\n\r\n'),
+      'HTTP/1.1 100 Continue',
+    );
+    assert.equal(extractFinalHttpStatusLine(''), '');
+  });
+
+  it('falls back from Icecast PUT to SOURCE on empty/non-HTTP/method errors only', () => {
+    assert.equal(shouldFallbackIcecastPutToSource(''), true);
+    assert.equal(shouldFallbackIcecastPutToSource('BADVERB'), true);
+    assert.equal(shouldFallbackIcecastPutToSource('HTTP/1.1 400 Bad Request'), true);
+    assert.equal(shouldFallbackIcecastPutToSource('HTTP/1.1 405 Method Not Allowed'), true);
+    assert.equal(shouldFallbackIcecastPutToSource('HTTP/1.1 501 Not Implemented'), true);
+    assert.equal(shouldFallbackIcecastPutToSource('HTTP/1.1 401 Unauthorized'), false);
+    assert.equal(shouldFallbackIcecastPutToSource('HTTP/1.1 403 Forbidden'), false);
+    assert.equal(shouldFallbackIcecastPutToSource('HTTP/1.1 404 Not Found'), false);
+  });
+
   it('explains common upstream rejection lines', () => {
     assert.match(explainUpstreamError('radioco', 'HTTP/1.1 401 Unauthorized'), /Live Event/i);
     assert.match(explainUpstreamError('icecast', 'HTTP/1.0 403 Forbidden'), /403/);
     assert.match(explainUpstreamError('icecast', 'HTTP/1.0 404 Not Found'), /404/);
+    assert.match(
+      explainUpstreamError('icecast', 'HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 401 Unauthorized'),
+      /401/,
+    );
+    assert.match(explainUpstreamError('icecast', ''), /SOURCE.*SSL\/TLS.*mountpoint/i);
   });
 
   it('clamps encoding options and enforces Vorbis max >= min', () => {
