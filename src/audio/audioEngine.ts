@@ -1382,6 +1382,27 @@ export class ShawtAudioEngine {
     });
     const whip = new WhipPublisher();
     this.whip = whip;
+    let disconnectTimer: number | null = null;
+    const clearDisconnectTimer = () => {
+      if (disconnectTimer !== null) {
+        clearTimeout(disconnectTimer);
+        disconnectTimer = null;
+      }
+    };
+    const teardownFailed = (reason: string) => {
+      clearDisconnectTimer();
+      this.isStreaming = false;
+      if (this.whipStatsTimer !== null) {
+        clearInterval(this.whipStatsTimer);
+        this.whipStatsTimer = null;
+      }
+      if (this.whip === whip) {
+        this.whip = null;
+      }
+      void whip.stop();
+      this.callbacks.onLog('error', reason);
+      this.callbacks.onStreamState({ status: 'error', error: 'Koneksi WebRTC WHIP terputus.' });
+    };
     try {
       const turnUrl = args.server.whipTurnUrl?.trim();
       await whip.start(this.whipDest.stream, {
@@ -1400,22 +1421,27 @@ export class ShawtAudioEngine {
           : undefined,
         onStateChange: (st) => {
           if (this.whip !== whip || this.broadcastAttemptId !== attemptId) return;
-          if (st === 'failed' || st === 'disconnected') {
-            this.isStreaming = false;
-            if (this.whipStatsTimer !== null) {
-              clearInterval(this.whipStatsTimer);
-              this.whipStatsTimer = null;
-            }
-            if (st === 'failed') {
-              this.whip = null;
-              void whip.stop();
-            }
-            this.callbacks.onLog('error', `Koneksi WebRTC WHIP terputus (${st}).`);
-            this.callbacks.onStreamState({ status: 'error', error: 'Koneksi WebRTC WHIP terputus.' });
+          if (st === 'connected') {
+            clearDisconnectTimer();
+            return;
+          }
+          if (st === 'failed') {
+            teardownFailed('Koneksi WebRTC WHIP terputus (failed).');
+            return;
+          }
+          if (st === 'disconnected' && disconnectTimer === null) {
+            this.callbacks.onLog('warn', 'Sinyal WebRTC WHIP melemah, menunggu pemulihan hingga 5 detik...');
+            disconnectTimer = window.setTimeout(() => {
+              disconnectTimer = null;
+              if (this.whip === whip && this.broadcastAttemptId === attemptId) {
+                teardownFailed('Koneksi WebRTC WHIP terputus (disconnected).');
+              }
+            }, 5000);
           }
         },
       });
       if (this.broadcastAttemptId !== attemptId || this.whip !== whip) {
+        clearDisconnectTimer();
         await whip.stop();
         return;
       }
@@ -1430,7 +1456,10 @@ export class ShawtAudioEngine {
         error: null,
       });
       this.whipStatsTimer = window.setInterval(async () => {
-        if (!this.isStreaming || this.whip !== whip || this.broadcastAttemptId !== attemptId) return;
+        if (!this.isStreaming || this.whip !== whip || this.broadcastAttemptId !== attemptId) {
+          clearDisconnectTimer();
+          return;
+        }
         const s = await whip.getStatsSummary();
         if (!this.isStreaming || this.whip !== whip || this.broadcastAttemptId !== attemptId) return;
         this.bytesSent = s.bytesSent;
@@ -1443,6 +1472,7 @@ export class ShawtAudioEngine {
         });
       }, 1500);
     } catch (err) {
+      clearDisconnectTimer();
       await whip.stop();
       if (this.whip === whip) this.whip = null;
       if (this.broadcastAttemptId !== attemptId) return;

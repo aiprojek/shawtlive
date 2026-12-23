@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
   buildIcecastHandshake,
+  buildShoutcastHeaders,
   buildShoutcastPasswordLine,
   clampEncoding,
   cleanHeaderValue,
   codecMimeType,
+  explainShoutcastRejection,
   explainUpstreamError,
   extractFinalHttpStatusLine,
+  isIcecastSuccessStatusLine,
   isRootMountpoint,
   normalizeMountpoint,
   shouldFallbackIcecastPutToSource,
@@ -86,9 +89,11 @@ describe('src/server/icy helpers', () => {
     assert.equal(buildShoutcastPasswordLine(base), 'pw:#2\r\n');
     assert.equal(buildShoutcastPasswordLine({ ...base, username: 'dj1' }), 'dj1:pw:#2\r\n');
     assert.equal(buildShoutcastPasswordLine({ ...base, protocol: 'shoutcast1', username: 'dj1' }), 'pw\r\n');
+    const scHeaders = buildShoutcastHeaders(base);
+    assert.doesNotMatch(scHeaders, /shawtlive\.local/i);
   });
 
-  it('detects root mountpoint "/" and parses final HTTP status line safely', () => {
+  it('detects root mountpoint "/" and parses final HTTP/ICY status lines safely', () => {
     assert.equal(isRootMountpoint('/'), true);
     assert.equal(isRootMountpoint(' / '), true);
     assert.equal(isRootMountpoint(''), false);
@@ -100,24 +105,33 @@ describe('src/server/icy helpers', () => {
       'HTTP/1.1 401 Unauthorized',
     );
     assert.equal(
+      extractFinalHttpStatusLine('ICY 200 OK\r\n\r\n'),
+      'ICY 200 OK',
+    );
+    assert.equal(isIcecastSuccessStatusLine('ICY 200 OK'), true);
+    assert.equal(isIcecastSuccessStatusLine('HTTP/1.1 100 Continue'), true);
+    assert.equal(isIcecastSuccessStatusLine('HTTP/1.1 401 Unauthorized'), false);
+    assert.equal(
       extractFinalHttpStatusLine('HTTP/1.1 100 Continue\r\n\r\n'),
       'HTTP/1.1 100 Continue',
     );
     assert.equal(extractFinalHttpStatusLine(''), '');
   });
 
-  it('falls back from Icecast PUT to SOURCE on empty/non-HTTP/method errors only', () => {
+  it('falls back from Icecast PUT to SOURCE on empty/non-HTTP/method/header errors only', () => {
     assert.equal(shouldFallbackIcecastPutToSource(''), true);
     assert.equal(shouldFallbackIcecastPutToSource('BADVERB'), true);
     assert.equal(shouldFallbackIcecastPutToSource('HTTP/1.1 400 Bad Request'), true);
     assert.equal(shouldFallbackIcecastPutToSource('HTTP/1.1 405 Method Not Allowed'), true);
+    assert.equal(shouldFallbackIcecastPutToSource('HTTP/1.1 411 Length Required'), true);
+    assert.equal(shouldFallbackIcecastPutToSource('HTTP/1.1 417 Expectation Failed'), true);
     assert.equal(shouldFallbackIcecastPutToSource('HTTP/1.1 501 Not Implemented'), true);
     assert.equal(shouldFallbackIcecastPutToSource('HTTP/1.1 401 Unauthorized'), false);
     assert.equal(shouldFallbackIcecastPutToSource('HTTP/1.1 403 Forbidden'), false);
     assert.equal(shouldFallbackIcecastPutToSource('HTTP/1.1 404 Not Found'), false);
   });
 
-  it('explains common upstream rejection lines', () => {
+  it('explains common Icecast, Radio.co, and SHOUTcast rejection lines', () => {
     assert.match(explainUpstreamError('radioco', 'HTTP/1.1 401 Unauthorized'), /Live Event/i);
     assert.match(explainUpstreamError('icecast', 'HTTP/1.0 403 Forbidden'), /403/);
     assert.match(explainUpstreamError('icecast', 'HTTP/1.0 404 Not Found'), /404/);
@@ -125,7 +139,17 @@ describe('src/server/icy helpers', () => {
       explainUpstreamError('icecast', 'HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 401 Unauthorized'),
       /401/,
     );
-    assert.match(explainUpstreamError('icecast', ''), /SOURCE.*SSL\/TLS.*mountpoint/i);
+    assert.match(
+      explainUpstreamError('icecast', '', { triedFallback: true, method: 'SOURCE', tls: false }),
+      /PUT → SOURCE.*non-TLS.*SSL\/TLS.*mountpoint/i,
+    );
+    assert.match(
+      explainUpstreamError('radioco', '', { triedFallback: true, method: 'SOURCE', tls: true }),
+      /Radio\.co.*PUT → SOURCE.*TLS/i,
+    );
+    assert.match(explainShoutcastRejection('Stream already connected'), /dipakai penyiar lain/i);
+    assert.match(explainShoutcastRejection('Server full'), /penuh/i);
+    assert.match(explainShoutcastRejection('Invalid password'), /kredensial/i);
   });
 
   it('clamps encoding options and enforces Vorbis max >= min', () => {

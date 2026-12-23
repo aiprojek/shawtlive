@@ -73,26 +73,30 @@ export function isRootMountpoint(raw: unknown): boolean {
 
 export function extractFinalHttpStatusLine(rawResponse: string): string {
   const lines = String(rawResponse ?? '').split(/\r?\n/);
-  let lastHttpLine = '';
+  let lastStatusLine = '';
   let firstNonEmpty = '';
   for (const line of lines) {
     const cleanLine = line.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 160);
     if (!cleanLine) continue;
     if (!firstNonEmpty) firstNonEmpty = cleanLine;
-    if (/^HTTP\/1\.\d\s+\d{3}\b/i.test(cleanLine)) {
-      lastHttpLine = cleanLine;
+    if (/^(?:HTTP\/1\.\d|ICY)\s+\d{3}\b/i.test(cleanLine)) {
+      lastStatusLine = cleanLine;
     }
   }
-  return lastHttpLine || firstNonEmpty;
+  return lastStatusLine || firstNonEmpty;
+}
+
+export function isIcecastSuccessStatusLine(statusLine: string): boolean {
+  return /^(?:HTTP\/1\.\d|ICY)\s+(100|200)\b/i.test(String(statusLine ?? '').trim());
 }
 
 export function shouldFallbackIcecastPutToSource(statusLine: string): boolean {
   const cleanLine = String(statusLine ?? '').trim();
   // Server menutup koneksi kosong atau membalas non-HTTP saat menerima PUT
   if (!cleanLine) return true;
-  if (!/^HTTP\/1\.\d\s+\d{3}\b/i.test(cleanLine)) return true;
-  // Kode penolakan metode PUT (jangan retry pada 401/403/404 agar tidak memicu blokir)
-  return /^HTTP\/1\.\d\s+(400|405|501)\b/i.test(cleanLine);
+  if (!/^(?:HTTP\/1\.\d|ICY)\s+\d{3}\b/i.test(cleanLine)) return true;
+  // Kode penolakan metode/header PUT (jangan retry pada 401/403/404 agar tidak memicu blokir)
+  return /^HTTP\/1\.\d\s+(400|405|411|417|501)\b/i.test(cleanLine);
 }
 
 export function codecMimeType(codec: AudioCodec): string {
@@ -164,7 +168,10 @@ export function buildShoutcastHeaders(payload: ConnectPayload): string {
     `content-type:${mime}`,
     `icy-name:${cleanHeaderValue(info.name) || 'ShawtLive Broadcast'}`,
     `icy-genre:${cleanHeaderValue(info.genre) || 'Various'}`,
-    `icy-url:${cleanHeaderValue(info.url) || 'https://shawtlive.local'}`,
+  ];
+  const infoUrl = cleanHeaderValue(info.url);
+  if (infoUrl) lines.push(`icy-url:${infoUrl}`);
+  lines.push(
     `icy-irc:${cleanHeaderValue(info.irc) || 'N/A'}`,
     `icy-icq:${cleanHeaderValue(info.icq) || 'N/A'}`,
     `icy-aim:${cleanHeaderValue(info.aim) || 'N/A'}`,
@@ -174,11 +181,44 @@ export function buildShoutcastHeaders(payload: ConnectPayload): string {
     `icy-reset:1`,
     '',
     '',
-  ];
+  );
   return lines.join('\r\n');
 }
 
-export function explainUpstreamError(protocol: ServerProtocol, rawResponse: string): string {
+export interface UpstreamErrorContext {
+  triedFallback?: boolean;
+  method?: 'PUT' | 'SOURCE';
+  tls?: boolean;
+}
+
+export function explainShoutcastRejection(rawResponse: string): string {
+  const text = String(rawResponse ?? '').replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 160);
+  if (!text) {
+    return 'SHOUTcast menutup koneksi tanpa respons. Periksa kecocokan SSL/TLS, port dasar (source di port + 1), dan versi SHOUTcast.';
+  }
+  if (/already connected|already in use|busy|source.*connected/i.test(text)) {
+    return `SHOUTcast menolak koneksi: stream/SID sedang dipakai penyiar lain (${text}).`;
+  }
+  if (/full|max.*source|max.*client|limit/i.test(text)) {
+    return `SHOUTcast menolak koneksi: batas sumber/pendengar server penuh (${text}).`;
+  }
+  if (/invalid|unauthorized|password|denied|forbidden|401|403/i.test(text)) {
+    return `SHOUTcast menolak kredensial: ${text}. Periksa password source, DJ username (v2), dan SID.`;
+  }
+  if (/sid|stream not found|unknown stream|no such stream/i.test(text)) {
+    return `SHOUTcast menolak koneksi: Stream ID (SID) tidak ditemukan (${text}).`;
+  }
+  return `SHOUTcast menolak koneksi: ${text}`;
+}
+
+export function explainUpstreamError(
+  protocol: ServerProtocol,
+  rawResponse: string,
+  context?: UpstreamErrorContext,
+): string {
+  if (protocol === 'shoutcast1' || protocol === 'shoutcast2') {
+    return explainShoutcastRejection(rawResponse);
+  }
   const statusLine = extractFinalHttpStatusLine(rawResponse);
   if (protocol === 'radioco') {
     if (/401|403|invalid password|unauthorized/i.test(statusLine)) {
@@ -186,7 +226,7 @@ export function explainUpstreamError(protocol: ServerProtocol, rawResponse: stri
     }
   }
   if (/401|unauthorized|invalid password/i.test(statusLine)) {
-    return 'Otentikasi ditolak (401). Periksa username, password source, atau mountpoint server.';
+    return 'Otentikasi ditolak (401). Periksa username ("source" atau DJ username), password source, atau mountpoint server.';
   }
   if (/403/.test(statusLine)) {
     return 'Akses ditolak (403). Mountpoint mungkin sedang dipakai penyiar lain atau kredensial salah.';
@@ -195,10 +235,14 @@ export function explainUpstreamError(protocol: ServerProtocol, rawResponse: stri
     return 'Mountpoint tidak ditemukan (404).';
   }
   if (!statusLine) {
-    if (protocol === 'icecast') {
-      return 'Server menolak koneksi: tanpa respons. Periksa metode Icecast (coba SOURCE), kecocokan SSL/TLS, mountpoint selain "/", dan pastikan port adalah port source/DJ.';
+    const modeNote = context?.triedFallback
+      ? `PUT → SOURCE`
+      : context?.method || 'PUT/SOURCE';
+    const tlsNote = context?.tls === true ? 'TLS' : context?.tls === false ? 'non-TLS' : 'TCP/TLS';
+    if (protocol === 'radioco') {
+      return `Radio.co menutup koneksi tanpa respons (${modeNote}, ${tlsNote}). Periksa SSL/TLS, port, jadwal Live Event, atau coba tipe SHOUTcast jika panel memakai kredensial DJ SHOUTcast.`;
     }
-    return 'Server menutup koneksi tanpa respons. Periksa kecocokan SSL/TLS, protokol, dan port server.';
+    return `Server menutup koneksi tanpa respons (${modeNote}, ${tlsNote}). Periksa kecocokan SSL/TLS, port source/DJ (bukan port listener/panel), username ("source" vs username DJ), dan mountpoint selain "/".`;
   }
   return `Server menolak koneksi: ${statusLine}`;
 }

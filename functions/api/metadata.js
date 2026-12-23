@@ -23,14 +23,14 @@ function inspectMetadataResponse(protocol, status, bodyText) {
         reason: `Otentikasi pembaruan judul ditolak server (HTTP ${status}). Periksa password/username admin atau source.`,
       };
     }
-    return { ok: false, fatal: false, reason: `Server menolak pembaruan lagu (HTTP ${status}).` };
+    return { ok: false, fatal: false, reason: `Server menolak pembaruan judul siaran (HTTP ${status}).` };
   }
   if (protocol === 'shoutcast1' || protocol === 'shoutcast2') {
     const text = String(bodyText || '');
     if (
       /\b(invalid password|invalid administrator password|wrong password|unauthorized|not authorized|access denied)\b/i.test(text)
     ) {
-      return { ok: false, fatal: true, reason: 'Password admin/source SHOUTcast ditolak saat memperbarui judul lagu.' };
+      return { ok: false, fatal: true, reason: 'Password admin/source SHOUTcast ditolak saat memperbarui judul siaran.' };
     }
     if (/\b(stream not found|no such stream|invalid sid|unknown stream)\b/i.test(text)) {
       return { ok: false, fatal: true, reason: 'Stream ID (SID) SHOUTcast tidak ditemukan atau belum aktif.' };
@@ -91,27 +91,29 @@ export async function onRequestPost({ request, env }) {
         url: `${scheme}://${safeHost}:${port}/admin.cgi?pass=${encodeURIComponent(combined)}&sid=${sid}&mode=updinfo&song=${encSong}`,
         headers: { 'User-Agent': ua },
       });
+      candidates.push({
+        url: `${scheme}://${safeHost}:${port}/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
+        headers: { Authorization: `Basic ${toBase64(combined)}`, 'User-Agent': ua },
+      });
     }
     candidates.push({
       url: `${scheme}://${safeHost}:${port}/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
       headers: { 'User-Agent': ua },
+    });
+    candidates.push({
+      url: `${scheme}://${safeHost}:${port}/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
+      headers: { Authorization: `Basic ${toBase64(`admin:${pass}`)}`, 'User-Agent': ua },
     });
     if (body.protocol === 'shoutcast1' || sid === 1) {
       candidates.push({
         url: `${scheme}://${safeHost}:${port}/admin.cgi?mode=updinfo&pass=${encPass}&song=${encSong}`,
         headers: { 'User-Agent': ua },
       });
-    } else if (body.protocol === 'shoutcast2' && user) {
-      const combined = `${user}:${pass}`;
-      candidates.push({
-        url: `${scheme}://${safeHost}:${port}/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
-        headers: { Authorization: `Basic ${toBase64(combined)}`, 'User-Agent': ua },
-      });
     }
   }
 
   let lastStatus = 502;
-  let lastError = 'Gagal memperbarui metadata lagu.';
+  let lastError = 'Gagal memperbarui metadata judul siaran.';
   let allNetworkFailed = true;
 
   for (const cand of candidates) {
@@ -128,12 +130,12 @@ export async function onRequestPost({ request, env }) {
         return jsonResponse({ ok: true, status: result.status });
       }
       lastStatus = result.status;
-      lastError = check.reason || `Server menolak pembaruan lagu (HTTP ${result.status}).`;
+      lastError = check.reason || `Server menolak pembaruan judul siaran (HTTP ${result.status}).`;
       if (check.fatal || result.status === 401 || result.status === 403 || (result.status >= 200 && result.status < 300)) {
         break;
       }
     } catch (err) {
-      lastError = safePublicErrorMessage(err, 'Gagal memperbarui metadata lagu.');
+      lastError = safePublicErrorMessage(err, 'Gagal memperbarui metadata judul siaran.');
     }
   }
 

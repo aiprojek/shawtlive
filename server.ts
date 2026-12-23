@@ -21,6 +21,7 @@ import {
   explainUpstreamError,
   extractFinalHttpStatusLine,
   inspectMetadataResponse,
+  isIcecastSuccessStatusLine,
   isRootMountpoint,
   normalizeMountpoint,
   parseListenerCount,
@@ -293,6 +294,9 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
   if (!isShoutcast && isRootMountpoint(cfg.mountpoint)) {
     throw new Error('Mountpoint "/" tidak valid untuk Icecast. Isi nama mountpoint dari panel server (misalnya /stream atau /live).');
   }
+  if (isShoutcast && cfg.encoding.codec !== 'mp3' && cfg.encoding.codec !== 'aac') {
+    throw new Error(`SHOUTcast hanya mendukung codec MP3 atau AAC (saat ini: ${cfg.encoding.codec.toUpperCase()}).`);
+  }
 
   const attempt = (method: 'PUT' | 'SOURCE', fallbackTried = false): Promise<net.Socket | tls.TLSSocket> =>
     new Promise((resolve, reject) => {
@@ -312,29 +316,64 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
           });
 
       socket.setNoDelay(true);
-      socket.setTimeout(method === 'PUT' && !isShoutcast ? 7_000 : 10_000);
+      socket.setTimeout(method === 'PUT' && !isShoutcast ? 5_000 : 10_000);
 
       let settled = false;
-      let timedOut = false;
       let buffer = '';
+      let scDrainTimer: ReturnType<typeof setTimeout> | null = null;
+
+      const clearDrainTimer = () => {
+        if (scDrainTimer !== null) {
+          clearTimeout(scDrainTimer);
+          scDrainTimer = null;
+        }
+      };
 
       const fail = (err: Error) => {
         if (settled) return;
         settled = true;
+        clearDrainTimer();
         socket.removeAllListeners('data');
         socket.destroy();
         reject(err);
       };
 
-      const onTimeout = () => {
-        timedOut = true;
-        fail(new Error('Waktu jabat tangan (handshake) server habis.'));
+      const retrySource = () => {
+        if (settled) return;
+        settled = true;
+        clearDrainTimer();
+        socket.removeAllListeners('data');
+        socket.destroy();
+        attempt('SOURCE', true).then(resolve, reject);
       };
-      const onError = () => fail(new Error('Gagal terhubung ke server radio.'));
+
+      const onTimeout = () => {
+        if (!isShoutcast && method === 'PUT' && !fallbackTried) {
+          retrySource();
+          return;
+        }
+        const modeNote = fallbackTried ? 'PUT → SOURCE' : method;
+        const tlsNote = cfg.tls ? 'TLS' : 'non-TLS';
+        fail(
+          new Error(
+            isShoutcast
+              ? 'Waktu jabat tangan (handshake) server SHOUTcast habis.'
+              : `Waktu handshake server habis (${modeNote}, ${tlsNote}). Periksa SSL/TLS, port source/DJ, atau apakah host memblokir koneksi relay.`,
+          ),
+        );
+      };
+      const onError = () => {
+        if (!isShoutcast && method === 'PUT' && !fallbackTried) {
+          retrySource();
+          return;
+        }
+        fail(new Error('Gagal terhubung ke server radio.'));
+      };
 
       const succeed = () => {
         if (settled) return;
         settled = true;
+        clearDrainTimer();
         socket.setTimeout(0);
         socket.removeAllListeners('data');
         socket.removeListener('error', onError);
@@ -346,12 +385,11 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
       socket.once('error', onError);
       socket.once('close', () => {
         if (settled) return;
-        if (!isShoutcast && method === 'PUT' && !fallbackTried && !timedOut) {
-          settled = true;
-          attempt('SOURCE', true).then(resolve, reject);
+        if (!isShoutcast && method === 'PUT' && !fallbackTried) {
+          retrySource();
           return;
         }
-        fail(new Error(explainUpstreamError(cfg.protocol, buffer)));
+        fail(new Error(explainUpstreamError(cfg.protocol, buffer, { triedFallback: fallbackTried, method, tls: Boolean(cfg.tls) })));
       });
 
       const onConnect = () => {
@@ -375,30 +413,43 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
           return;
         }
         if (isShoutcast) {
-          if (buffer.includes('\n')) {
-            if (buffer.includes('OK2')) {
+          const hasEndHeaders = /\r\n\r\n|\n\n/.test(buffer);
+          if (buffer.includes('OK2')) {
+            if (hasEndHeaders) {
               socket.write(buildShoutcastHeaders(cfg), 'utf8');
               succeed();
-            } else {
-              fail(new Error(explainUpstreamError(cfg.protocol, buffer)));
+              return;
             }
+            if (scDrainTimer === null) {
+              scDrainTimer = setTimeout(() => {
+                if (!settled) {
+                  socket.write(buildShoutcastHeaders(cfg), 'utf8');
+                  succeed();
+                }
+              }, 200);
+            }
+            return;
+          }
+          if (
+            hasEndHeaders ||
+            (/invalid|unauthorized|already connected|already in use|full|denied|forbidden|error/i.test(buffer) && buffer.includes('\n'))
+          ) {
+            fail(new Error(explainUpstreamError(cfg.protocol, buffer)));
           }
           return;
         }
 
-        if (buffer.includes('\r\n\r\n') || buffer.includes('\n\n') || /^HTTP\/1\.\d\s+\d{3}[^\r\n]*\r?\n/.test(buffer)) {
+        if (buffer.includes('\r\n\r\n') || buffer.includes('\n\n') || /^ICY\s+\d{3}[^\r\n]*\r?\n/i.test(buffer)) {
           const finalLine = extractFinalHttpStatusLine(buffer);
-          if (/^HTTP\/1\.\d\s+(100|200)\b/i.test(finalLine)) {
+          if (isIcecastSuccessStatusLine(finalLine)) {
             succeed();
             return;
           }
           if (method === 'PUT' && !fallbackTried && shouldFallbackIcecastPutToSource(finalLine)) {
-            settled = true;
-            socket.destroy();
-            attempt('SOURCE', true).then(resolve, reject);
+            retrySource();
             return;
           }
-          fail(new Error(explainUpstreamError(cfg.protocol, buffer)));
+          fail(new Error(explainUpstreamError(cfg.protocol, buffer, { triedFallback: fallbackTried, method, tls: Boolean(cfg.tls) })));
         }
       });
     });
@@ -727,7 +778,7 @@ async function startServer() {
       });
 
       let lastStatus = 502;
-      let lastError = 'Gagal memperbarui metadata lagu.';
+      let lastError = 'Gagal memperbarui metadata judul siaran.';
       let allNetworkFailed = true;
 
       for (const cand of candidates) {
@@ -746,9 +797,12 @@ async function startServer() {
             return;
           }
           lastStatus = result.status;
-          lastError = check.reason || `Server menolak pembaruan lagu (HTTP ${result.status}).`;
+          lastError = check.reason || `Server menolak pembaruan judul siaran (HTTP ${result.status}).`;
+          if (result.status === 401 || result.status === 403 || (result.status >= 200 && result.status < 300)) {
+            break;
+          }
         } catch (err) {
-          lastError = safeServerErrorMessage(err, 'Gagal memperbarui metadata lagu.');
+          lastError = safeServerErrorMessage(err, 'Gagal memperbarui metadata judul siaran.');
         }
       }
 
@@ -760,7 +814,7 @@ async function startServer() {
     } catch (err) {
       res.status(400).json({
         ok: false,
-        error: safeServerErrorMessage(err, 'Gagal memperbarui metadata lagu.'),
+        error: safeServerErrorMessage(err, 'Gagal memperbarui metadata judul siaran.'),
       });
     }
   });

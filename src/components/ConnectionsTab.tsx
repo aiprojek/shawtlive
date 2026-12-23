@@ -514,8 +514,6 @@ export function ConnectionsTab({
                     value={editingServer.type}
                     onChange={(e) => {
                       const type = e.target.value as ServerType;
-                      const nextPort = type === 'radioco' ? 8000 : editingServer.port;
-                      if (type === 'radioco') setPortDraft('8000');
                       setFormError(null);
                       const isShout = type === 'shoutcast1' || type === 'shoutcast2';
                       const nextUsername = isShout
@@ -526,7 +524,6 @@ export function ConnectionsTab({
                       setEditingServer({
                         ...editingServer,
                         type,
-                        port: nextPort,
                         username: nextUsername,
                         mountpoint: type === 'radioco' ? '/live' : editingServer.mountpoint || '/stream',
                       });
@@ -747,13 +744,28 @@ export function ConnectionsTab({
                             <option value="SOURCE">SOURCE (Icecast lama / kompatibel)</option>
                           </StudioSelect>
                           <p className="mt-1.5 text-[11px] leading-relaxed text-[#8B92A0]">
-                            Otomatis beralih ke SOURCE bila PUT ditolak atau koneksi ditutup. Untuk Centova Cast / Icecast lama, pilih SOURCE.
+                            Otomatis beralih ke SOURCE bila PUT ditolak, timeout, atau koneksi ditutup. Untuk Centova Cast / Icecast lama, pilih SOURCE dan cek apakah username memakai <span className="font-mono">source</span> atau username DJ.
                           </p>
                         </div>
+                        {editingServer.type === 'radioco' && (
+                          <div className="sm:col-span-2">
+                            <p className="text-[11px] leading-relaxed text-[#8B92A0]">
+                              Radio.co: jika dashboard Anda memberikan kredensial Live DJ bergaya SHOUTcast (tanpa mountpoint), pilih tipe <span className="text-[#D1D5DB]">SHOUTcast v1/v2</span>. Untuk jumlah pendengar, isi URL status publik Radio.co pada kolom statistik kustom di bawah.
+                            </p>
+                          </div>
+                        )}
                       </>
                     )}
 
-                    {(editingServer.type === 'shoutcast1' || editingServer.type === 'shoutcast2') && (
+                    {editingServer.type === 'shoutcast1' && (
+                      <div className="sm:col-span-2">
+                        <p className="text-[11px] leading-relaxed text-[#8B92A0]">
+                          SHOUTcast hanya mendukung codec <span className="text-[#D1D5DB]">MP3</span> atau <span className="text-[#D1D5DB]">AAC</span>. Mode v1 memakai 1 stream per port (tanpa SID).
+                        </p>
+                      </div>
+                    )}
+
+                    {editingServer.type === 'shoutcast2' && (
                       <div>
                         <FieldLabel htmlFor="srv-sid" label="Stream ID (SID)" />
                         <StudioInput
@@ -775,6 +787,9 @@ export function ConnectionsTab({
                             setEditingServer({ ...editingServer, shoutcastSid: n });
                           }}
                         />
+                        <p className="mt-1.5 text-[11px] leading-relaxed text-[#8B92A0]">
+                          SHOUTcast hanya mendukung codec <span className="text-[#D1D5DB]">MP3</span> atau <span className="text-[#D1D5DB]">AAC</span>.
+                        </p>
                       </div>
                     )}
 

@@ -51,21 +51,39 @@ function tuneOpusSdp(sdp: string, opts: WhipOptions): string {
   }
   if (!opusPt) return sdp;
 
-  const params = [
-    'minptime=10',
-    `useinbandfec=${opts.fec ? 1 : 0}`,
-    `usedtx=${opts.dtx ? 1 : 0}`,
-    `stereo=${opts.stereo ? 1 : 0}`,
-    `sprop-stereo=${opts.stereo ? 1 : 0}`,
-    `maxaveragebitrate=${Math.max(16, Math.min(510, opts.bitrateKbps)) * 1000}`,
-  ];
+  const overrides: Record<string, string> = {
+    minptime: '10',
+    useinbandfec: opts.fec ? '1' : '0',
+    usedtx: opts.dtx ? '1' : '0',
+    stereo: opts.stereo ? '1' : '0',
+    'sprop-stereo': opts.stereo ? '1' : '0',
+    maxaveragebitrate: String(Math.max(16, Math.min(510, opts.bitrateKbps)) * 1000),
+  };
+
+  const mergeFmtp = (existing: string): string => {
+    const map = new Map<string, string>();
+    for (const part of existing.split(';')) {
+      const trimmed = part.trim();
+      if (!trimmed) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq > 0) {
+        map.set(trimmed.slice(0, eq).trim().toLowerCase(), trimmed.slice(eq + 1).trim());
+      }
+    }
+    for (const [k, v] of Object.entries(overrides)) {
+      map.set(k, v);
+    }
+    return Array.from(map.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join(';');
+  };
 
   const fmtpPrefix = `a=fmtp:${opusPt} `;
   let found = false;
   const updated = lines.map((line) => {
     if (line.startsWith(fmtpPrefix)) {
       found = true;
-      return `${fmtpPrefix}${params.join(';')}`;
+      return `${fmtpPrefix}${mergeFmtp(line.slice(fmtpPrefix.length))}`;
     }
     return line;
   });
@@ -73,7 +91,7 @@ function tuneOpusSdp(sdp: string, opts: WhipOptions): string {
   if (!found) {
     const rtpmapIdx = updated.findIndex((l) => l.startsWith(`a=rtpmap:${opusPt} `));
     if (rtpmapIdx >= 0) {
-      updated.splice(rtpmapIdx + 1, 0, `${fmtpPrefix}${params.join(';')}`);
+      updated.splice(rtpmapIdx + 1, 0, `${fmtpPrefix}${mergeFmtp('')}`);
     }
   }
   return updated.join('\r\n');
@@ -111,6 +129,29 @@ export class WhipPublisher {
       iceServers.push(turn);
     }
 
+    // RFC 9725: coba ambil konfigurasi ICE/TURN server via OPTIONS sebelum createOffer
+    const preflightHeaders: Record<string, string> = {};
+    if (this.token) preflightHeaders.Authorization = `Bearer ${this.token}`;
+    try {
+      const optCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const optTimer = optCtrl ? setTimeout(() => optCtrl.abort(), 2000) : null;
+      try {
+        const optRes = await fetch(parsed.toString(), {
+          method: 'OPTIONS',
+          headers: preflightHeaders,
+          signal: optCtrl?.signal,
+        });
+        const optIce = parseIceServerLinks(optRes.headers.get('Link'));
+        if (optIce.length > 0) {
+          iceServers.push(...optIce);
+        }
+      } finally {
+        if (optTimer !== null) clearTimeout(optTimer);
+      }
+    } catch {
+      // Abaikan bila endpoint tidak mendukung OPTIONS atau dibatasi CORS
+    }
+
     const pc = new RTCPeerConnection({
       iceServers,
       bundlePolicy: 'max-bundle',
@@ -120,6 +161,11 @@ export class WhipPublisher {
     try {
       pc.onconnectionstatechange = () => {
         opts.onStateChange?.(pc.connectionState);
+      };
+      pc.oniceconnectionstatechange = () => {
+        if (pc.iceConnectionState === 'failed' && pc.connectionState !== 'failed') {
+          opts.onStateChange?.('failed');
+        }
       };
 
       const audioTrack = stream.getAudioTracks()[0];
@@ -151,7 +197,7 @@ export class WhipPublisher {
       const tunedSdp = offer.sdp ? tuneOpusSdp(offer.sdp, opts) : offer.sdp;
       await pc.setLocalDescription({ type: 'offer', sdp: tunedSdp });
 
-      // Tunggu ICE gathering selesai singkat (maks 1.8 detik)
+      // Tunggu ICE gathering selesai singkat (maks 3.5 detik agar kandidat TURN sempat terkumpul di jaringan seluler)
       await new Promise<void>((resolve) => {
         if (pc.iceGatheringState === 'complete') {
           resolve();
@@ -160,7 +206,7 @@ export class WhipPublisher {
         const timer = setTimeout(() => {
           pc.removeEventListener('icegatheringstatechange', onState);
           resolve();
-        }, 1800);
+        }, 3500);
         const onState = () => {
           if (pc.iceGatheringState === 'complete') {
             clearTimeout(timer);
@@ -199,7 +245,14 @@ export class WhipPublisher {
       }
 
       if (!res.ok) {
-        throw new Error(`Server WHIP menolak koneksi (HTTP ${res.status}).`);
+        let detail = '';
+        try {
+          const text = (await res.text()).replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 180);
+          if (text && !/^</.test(text)) detail = `: ${text}`;
+        } catch {
+          // ignore body read errors
+        }
+        throw new Error(`Server WHIP menolak koneksi (HTTP ${res.status})${detail}`);
       }
 
       // RFC 9725: terapkan ICE server dari header Link jika tersedia
@@ -257,6 +310,9 @@ export class WhipPublisher {
         }
       } else {
         answerSdp = (await res.text()).slice(0, MAX_SDP_BYTES);
+      }
+      if (!answerSdp.trim().startsWith('v=')) {
+        throw new Error('Respons server WHIP bukan format SDP yang valid.');
       }
       await pc.setRemoteDescription({ type: 'answer', sdp: answerSdp });
     } catch (err) {

@@ -604,32 +604,56 @@ function isRootWorkerMount(mountpoint) {
 
 function extractFinalHttpStatusLine(rawResponse) {
   const lines = String(rawResponse ?? '').split(/\r?\n/);
-  let lastHttpLine = '';
+  let lastStatusLine = '';
   let firstNonEmpty = '';
   for (const line of lines) {
     const cleanLine = cleanUpstreamText(line, 160);
     if (!cleanLine) continue;
     if (!firstNonEmpty) firstNonEmpty = cleanLine;
-    if (/^HTTP\/1\.\d\s+\d{3}\b/i.test(cleanLine)) {
-      lastHttpLine = cleanLine;
+    if (/^(?:HTTP\/1\.\d|ICY)\s+\d{3}\b/i.test(cleanLine)) {
+      lastStatusLine = cleanLine;
     }
   }
-  return lastHttpLine || firstNonEmpty;
+  return lastStatusLine || firstNonEmpty;
+}
+
+function isIcecastSuccessStatusLine(statusLine) {
+  return /^(?:HTTP\/1\.\d|ICY)\s+(100|200)\b/i.test(String(statusLine || '').trim());
 }
 
 function shouldFallbackIcecastPutToSource(statusLine) {
   const s = String(statusLine || '').trim();
   if (!s) return true;
-  if (!/^HTTP\/1\.\d\s+\d{3}\b/i.test(s)) return true;
-  return /^HTTP\/1\.\d\s+(400|405|501)\b/i.test(s);
+  if (!/^(?:HTTP\/1\.\d|ICY)\s+\d{3}\b/i.test(s)) return true;
+  return /^HTTP\/1\.\d\s+(400|405|411|417|501)\b/i.test(s);
 }
 
-function explainIcecastRejection(cfg, statusLine) {
+function explainShoutcastRejection(rawResponse) {
+  const text = cleanUpstreamText(rawResponse, 160);
+  if (!text) {
+    return 'SHOUTcast menutup koneksi tanpa respons. Periksa kecocokan SSL/TLS, port dasar (source di port + 1), dan versi SHOUTcast.';
+  }
+  if (/already connected|already in use|busy|source.*connected/i.test(text)) {
+    return `SHOUTcast menolak koneksi: stream/SID sedang dipakai penyiar lain (${text}).`;
+  }
+  if (/full|max.*source|max.*client|limit/i.test(text)) {
+    return `SHOUTcast menolak koneksi: batas sumber/pendengar server penuh (${text}).`;
+  }
+  if (/invalid|unauthorized|password|denied|forbidden|401|403/i.test(text)) {
+    return `SHOUTcast menolak kredensial: ${text}. Periksa password source, DJ username (v2), dan SID.`;
+  }
+  if (/sid|stream not found|unknown stream|no such stream/i.test(text)) {
+    return `SHOUTcast menolak koneksi: Stream ID (SID) tidak ditemukan (${text}).`;
+  }
+  return `SHOUTcast menolak koneksi: ${text}`;
+}
+
+function explainIcecastRejection(cfg, statusLine, triedFallback, method) {
   if (cfg.protocol === 'radioco' && /401|403|invalid password|unauthorized/i.test(statusLine)) {
     return 'Radio.co menolak koneksi. Pastikan jadwal Live Event aktif dan password benar.';
   }
   if (/401|unauthorized|invalid password/i.test(statusLine)) {
-    return 'Otentikasi ditolak (401). Periksa username, password source, atau mountpoint server.';
+    return 'Otentikasi ditolak (401). Periksa username ("source" atau DJ username), password source, atau mountpoint server.';
   }
   if (/403/.test(statusLine)) {
     return 'Akses ditolak (403). Mountpoint mungkin sedang dipakai penyiar lain atau kredensial salah.';
@@ -638,7 +662,12 @@ function explainIcecastRejection(cfg, statusLine) {
     return 'Mountpoint tidak ditemukan (404).';
   }
   if (!statusLine) {
-    return 'Server menolak koneksi: tanpa respons. Periksa metode Icecast (coba SOURCE), kecocokan SSL/TLS, mountpoint selain "/", dan pastikan port adalah port source/DJ.';
+    const modeNote = triedFallback ? 'PUT → SOURCE' : method || 'PUT/SOURCE';
+    const tlsNote = cfg.tls ? 'TLS' : 'non-TLS';
+    if (cfg.protocol === 'radioco') {
+      return `Radio.co menutup koneksi tanpa respons (${modeNote}, ${tlsNote}). Periksa SSL/TLS, port, jadwal Live Event, atau coba tipe SHOUTcast jika panel memakai kredensial DJ SHOUTcast.`;
+    }
+    return `Server menutup koneksi tanpa respons (${modeNote}, ${tlsNote}). Periksa kecocokan SSL/TLS, port source/DJ (bukan port listener/panel), username ("source" vs username DJ), dan mountpoint selain "/".`;
   }
   return `Server menolak koneksi: ${statusLine}`;
 }
@@ -650,7 +679,10 @@ function buildShoutcastHeaders(cfg) {
     `content-type:${enc.codec === 'aac' ? 'audio/aacp' : 'audio/mpeg'}`,
     `icy-name:${clean(info.name) || 'ShawtLive Broadcast'}`,
     `icy-genre:${clean(info.genre) || 'Various'}`,
-    `icy-url:${clean(info.url) || 'https://shawtlive.local'}`,
+  ];
+  const infoUrl = clean(info.url);
+  if (infoUrl) lines.push(`icy-url:${infoUrl}`);
+  lines.push(
     `icy-irc:${clean(info.irc) || 'N/A'}`,
     `icy-icq:${clean(info.icq) || 'N/A'}`,
     `icy-aim:${clean(info.aim) || 'N/A'}`,
@@ -660,7 +692,7 @@ function buildShoutcastHeaders(cfg) {
     'icy-reset:1',
     '',
     '',
-  ];
+  );
   return lines.join('\r\n');
 }
 
@@ -673,14 +705,14 @@ function inspectWorkerMetadataResponse(protocol, status, bodyText) {
         reason: `Otentikasi pembaruan judul ditolak server (HTTP ${status}). Periksa password/username admin atau source.`,
       };
     }
-    return { ok: false, fatal: false, reason: `Server menolak pembaruan lagu (HTTP ${status}).` };
+    return { ok: false, fatal: false, reason: `Server menolak pembaruan judul siaran (HTTP ${status}).` };
   }
   if (protocol === 'shoutcast1' || protocol === 'shoutcast2') {
     const text = String(bodyText || '');
     if (
       /\b(invalid password|invalid administrator password|wrong password|unauthorized|not authorized|access denied)\b/i.test(text)
     ) {
-      return { ok: false, fatal: true, reason: 'Password admin/source SHOUTcast ditolak saat memperbarui judul lagu.' };
+      return { ok: false, fatal: true, reason: 'Password admin/source SHOUTcast ditolak saat memperbarui judul siaran.' };
     }
     if (/\b(stream not found|no such stream|invalid sid|unknown stream)\b/i.test(text)) {
       return { ok: false, fatal: true, reason: 'Stream ID (SID) SHOUTcast tidak ditemukan atau belum aktif.' };
@@ -862,7 +894,7 @@ async function sendMetadataToUpstream(params, { preferSocket = false } = {}) {
 
   const song = cleanUpstreamText(params.song, 300);
   if (!song) {
-    return { ok: false, status: 400, error: 'Judul lagu kosong.' };
+    return { ok: false, status: 400, error: 'Judul siaran kosong.' };
   }
 
   const tls = Boolean(params.tls);
@@ -897,21 +929,23 @@ async function sendMetadataToUpstream(params, { preferSocket = false } = {}) {
         path: `/admin.cgi?pass=${encodeURIComponent(combined)}&sid=${sid}&mode=updinfo&song=${encSong}`,
         headers: { 'User-Agent': ua },
       });
+      candidates.push({
+        path: `/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
+        headers: { Authorization: `Basic ${toBase64(combined)}`, 'User-Agent': ua },
+      });
     }
     candidates.push({
       path: `/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
       headers: { 'User-Agent': ua },
     });
+    candidates.push({
+      path: `/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
+      headers: { Authorization: `Basic ${toBase64(`admin:${pass}`)}`, 'User-Agent': ua },
+    });
     if (protocol === 'shoutcast1' || sid === 1) {
       candidates.push({
         path: `/admin.cgi?mode=updinfo&pass=${encPass}&song=${encSong}`,
         headers: { 'User-Agent': ua },
-      });
-    } else if (protocol === 'shoutcast2' && user) {
-      const combined = `${user}:${pass}`;
-      candidates.push({
-        path: `/admin.cgi?pass=${encPass}&sid=${sid}&mode=updinfo&song=${encSong}`,
-        headers: { Authorization: `Basic ${toBase64(combined)}`, 'User-Agent': ua },
       });
     }
   }
@@ -964,7 +998,7 @@ async function sendMetadataToUpstream(params, { preferSocket = false } = {}) {
         return { ok: true, status };
       }
       lastStatus = status;
-      lastError = check.reason || `Server menolak pembaruan lagu (HTTP ${status}).`;
+      lastError = check.reason || `Server menolak pembaruan judul siaran (HTTP ${status}).`;
       if (check.fatal || status === 401 || status === 403 || (status >= 200 && status < 300)) {
         return { ok: false, status: lastStatus, error: lastError };
       }
@@ -1262,6 +1296,10 @@ async function handleWebSocket(request, env, ctx) {
 
     try {
       if (isShoutcast) {
+        const encCodec = cfg.encoding?.codec;
+        if (encCodec && encCodec !== 'mp3' && encCodec !== 'aac') {
+          throw publicError(`SHOUTcast hanya mendukung codec MP3 atau AAC (saat ini: ${String(encCodec).toUpperCase()}).`);
+        }
         const pass = cleanSecret(cfg.password, 256);
         const rawUser = clean(cfg.username, 128);
         const user = rawUser && rawUser.toLowerCase() !== 'source' ? rawUser : '';
@@ -1273,12 +1311,15 @@ async function handleWebSocket(request, env, ctx) {
         const resp = await readHandshakeUntil(
           r,
           decoder,
-          (buf) => buf.includes('\n'),
+          (buf) =>
+            buf.includes('\r\n\r\n') ||
+            buf.includes('\n\n') ||
+            /OK2|invalid|unauthorized|already connected|already in use|full|denied|forbidden|error/i.test(buf) && buf.includes('\n'),
           10000,
           8192,
         );
         if (!resp.includes('OK2')) {
-          throw publicError(`SHOUTcast menolak password: ${cleanUpstreamText(resp) || 'tanpa respons'}`);
+          throw publicError(explainShoutcastRejection(resp));
         }
         if (!/\r\n\r\n|\n\n/.test(resp)) {
           let extra = '';
@@ -1320,26 +1361,30 @@ async function handleWebSocket(request, env, ctx) {
           resp = await readHandshakeUntil(
             r,
             decoder,
-            (buf) => buf.includes('\r\n\r\n') || buf.includes('\n\n') || /^HTTP\/1\.\d\s+\d{3}[^\r\n]*\r?\n/.test(buf),
-            method === 'PUT' ? 7000 : 10000,
+            (buf) => buf.includes('\r\n\r\n') || buf.includes('\n\n') || /^ICY\s+\d{3}[^\r\n]*\r?\n/i.test(buf),
+            method === 'PUT' ? 5000 : 10000,
             8192,
           );
         } catch (err) {
           readErr = err;
         }
         if (readErr) {
-          const isTimeout = /habis/i.test(String(readErr?.message || ''));
-          if (method === 'PUT' && !cfg._putFallbackTried && !isTimeout) {
+          if (method === 'PUT' && !cfg._putFallbackTried) {
             try { await r.cancel(); } catch {}
             try { r.releaseLock(); } catch {}
             try { w.releaseLock(); } catch {}
             try { await socket.close(); } catch {}
             return openUpstream({ ...cfg, icecastMethod: 'SOURCE', _putFallbackTried: true });
           }
+          if (/habis/i.test(String(readErr?.message || ''))) {
+            const modeNote = cfg._putFallbackTried ? 'PUT → SOURCE' : method;
+            const tlsNote = cfg.tls ? 'TLS' : 'non-TLS';
+            throw publicError(`Waktu handshake server habis (${modeNote}, ${tlsNote}). Periksa SSL/TLS, port source/DJ, atau apakah host memblokir koneksi relay.`);
+          }
           throw readErr;
         }
         const finalLine = extractFinalHttpStatusLine(resp);
-        if (!/^HTTP\/1\.\d\s+(100|200)\b/i.test(finalLine)) {
+        if (!isIcecastSuccessStatusLine(finalLine)) {
           if (
             method === 'PUT' &&
             !cfg._putFallbackTried &&
@@ -1351,7 +1396,7 @@ async function handleWebSocket(request, env, ctx) {
             try { await socket.close(); } catch {}
             return openUpstream({ ...cfg, icecastMethod: 'SOURCE', _putFallbackTried: true });
           }
-          throw publicError(explainIcecastRejection(cfg, finalLine));
+          throw publicError(explainIcecastRejection(cfg, finalLine, Boolean(cfg._putFallbackTried), method));
         }
       }
     } catch (err) {
@@ -1441,13 +1486,13 @@ async function handleWebSocket(request, env, ctx) {
             id: reqId,
             ok: false,
             status: 429,
-            error: 'Terlalu banyak pembaruan judul lagu. Tunggu sebentar.',
+            error: 'Terlalu banyak pembaruan judul siaran. Tunggu sebentar.',
           });
           return;
         }
         const song = cleanUpstreamText(msg.song, 300);
         if (!song) {
-          sendJson({ type: 'metadata_result', id: reqId, ok: false, status: 400, error: 'Judul lagu kosong.' });
+          sendJson({ type: 'metadata_result', id: reqId, ok: false, status: 400, error: 'Judul siaran kosong.' });
           return;
         }
         const cfgSnapshot = activeConnectCfg;
