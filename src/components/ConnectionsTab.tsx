@@ -257,15 +257,6 @@ export function ConnectionsTab({
       return;
     }
     const parsedSid = Math.max(1, Math.round(Number(sidDraft.trim()) || 1));
-    if (
-      (editingServer.type === 'icecast' || editingServer.type === 'radioco') &&
-      editingServer.mountpoint.replace(/\s+/g, '') === '/'
-    ) {
-      setFormError(
-        'Mountpoint tidak boleh hanya "/". Isi nama mountpoint dari panel server (misalnya /stream atau /live).',
-      );
-      return;
-    }
 
     const nextItem: ServerProfile = {
       ...editingServer,
@@ -731,8 +722,8 @@ export function ConnectionsTab({
                             placeholder="/live"
                           />
                           {editingServer.mountpoint.replace(/\s+/g, '') === '/' && (
-                            <p className="mt-1.5 text-[11px] leading-relaxed text-[#FCD34D]">
-                              Mountpoint &ldquo;/&rdquo; tidak valid untuk Icecast. Ganti sesuai mountpoint dari panel server (misalnya <span className="font-mono">/stream</span> atau <span className="font-mono">/live</span>).
+                            <p className="mt-1.5 text-[11px] leading-relaxed text-[#9CA3AF]">
+                              Mountpoint <span className="font-mono">/</span> digunakan oleh sebagian panel DJ (misalnya AzuraCast / Liquidsoap / Centova AutoDJ). Jika server membalas 404 atau 401, coba ganti sesuai mountpoint di panel (contoh: <span className="font-mono">/stream</span> atau <span className="font-mono">/live</span>).
                             </p>
                           )}
                         </div>

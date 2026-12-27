@@ -22,7 +22,6 @@ import {
   extractFinalHttpStatusLine,
   inspectMetadataResponse,
   isIcecastSuccessStatusLine,
-  isRootMountpoint,
   normalizeMountpoint,
   parseListenerCount,
   shouldFallbackIcecastPutToSource,
@@ -291,9 +290,6 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
   const targetPort = isShoutcast ? sanitizePort(basePort + 1) : basePort;
   const resolved = await resolvePublicHost(cfg.host);
 
-  if (!isShoutcast && isRootMountpoint(cfg.mountpoint)) {
-    throw new Error('Mountpoint "/" tidak valid untuk Icecast. Isi nama mountpoint dari panel server (misalnya /stream atau /live).');
-  }
   if (isShoutcast && cfg.encoding.codec !== 'mp3' && cfg.encoding.codec !== 'aac') {
     throw new Error(`SHOUTcast hanya mendukung codec MP3 atau AAC (saat ini: ${cfg.encoding.codec.toUpperCase()}).`);
   }

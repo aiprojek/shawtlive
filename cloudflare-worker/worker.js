@@ -596,13 +596,6 @@ function buildIcecastReq(cfg, method) {
   return `${lines.join('\r\n')}\r\n\r\n`;
 }
 
-function isRootWorkerMount(mountpoint) {
-  const raw = clean(mountpoint || '', 200).replace(/\s+/g, '');
-  if (!raw) return false;
-  const normalized = (raw.startsWith('/') ? raw : `/${raw}`).replace(/^\/+/, '/');
-  return normalized === '/';
-}
-
 function extractFinalHttpStatusLine(rawResponse) {
   const lines = String(rawResponse ?? '').split(/\r?\n/);
   let lastStatusLine = '';
@@ -660,7 +653,7 @@ function explainIcecastRejection(cfg, statusLine, triedFallback, method) {
     return 'Akses ditolak (403). Mountpoint mungkin sedang dipakai penyiar lain atau kredensial salah.';
   }
   if (/404/.test(statusLine)) {
-    return 'Mountpoint tidak ditemukan (404).';
+    return 'Mountpoint tidak ditemukan (404). Periksa penulisan mountpoint di panel server (contoh: /, /stream, atau /live).';
   }
   if (!statusLine) {
     const modeNote = triedFallback
@@ -672,7 +665,7 @@ function explainIcecastRejection(cfg, statusLine, triedFallback, method) {
     if (cfg.protocol === 'radioco') {
       return `Radio.co menutup koneksi tanpa respons (${modeNote}, ${tlsNote}). Periksa SSL/TLS, port, jadwal Live Event, atau coba tipe SHOUTcast jika panel memakai kredensial DJ SHOUTcast.`;
     }
-    return `Server menutup koneksi tanpa respons (${modeNote}, ${tlsNote}). Periksa kecocokan SSL/TLS, port source/DJ (bukan port listener/panel), username ("source" vs username DJ), mountpoint selain "/", atau coba tipe SHOUTcast bila server bukan Icecast murni.`;
+    return `Server menutup koneksi tanpa respons (${modeNote}, ${tlsNote}). Periksa kecocokan SSL/TLS, port source/DJ (bukan port listener/panel), username ("source" vs username DJ), mountpoint sesuai panel (/, /stream, /live), atau coba tipe SHOUTcast bila server bukan Icecast murni.`;
   }
   return `Server menolak koneksi: ${statusLine}`;
 }
@@ -1401,9 +1394,6 @@ async function handleWebSocket(request, env, ctx) {
         }
         await w.write(encoder.encode(buildShoutcastHeaders(cfg)));
       } else {
-        if (isRootWorkerMount(cfg.mountpoint)) {
-          throw publicError('Mountpoint "/" tidak valid untuk Icecast. Isi nama mountpoint dari panel server (misalnya /stream atau /live).');
-        }
         const method = cfg.icecastMethod === 'SOURCE' ? 'SOURCE' : 'PUT';
         const altMethod = method === 'PUT' ? 'SOURCE' : 'PUT';
         await w.write(encoder.encode(buildIcecastReq(cfg, method)));

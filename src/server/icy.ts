@@ -234,7 +234,7 @@ export function explainUpstreamError(
     return 'Akses ditolak (403). Mountpoint mungkin sedang dipakai penyiar lain atau kredensial salah.';
   }
   if (/404/.test(statusLine)) {
-    return 'Mountpoint tidak ditemukan (404).';
+    return 'Mountpoint tidak ditemukan (404). Periksa penulisan mountpoint di panel server (contoh: /, /stream, atau /live).';
   }
   if (!statusLine) {
     const modeNote = context?.triedFallback
@@ -246,7 +246,7 @@ export function explainUpstreamError(
     if (protocol === 'radioco') {
       return `Radio.co menutup koneksi tanpa respons (${modeNote}, ${tlsNote}). Periksa SSL/TLS, port, jadwal Live Event, atau coba tipe SHOUTcast jika panel memakai kredensial DJ SHOUTcast.`;
     }
-    return `Server menutup koneksi tanpa respons (${modeNote}, ${tlsNote}). Periksa kecocokan SSL/TLS, port source/DJ (bukan port listener/panel), username ("source" vs username DJ), mountpoint selain "/", atau coba tipe SHOUTcast bila server bukan Icecast murni.`;
+    return `Server menutup koneksi tanpa respons (${modeNote}, ${tlsNote}). Periksa kecocokan SSL/TLS, port source/DJ (bukan port listener/panel), username ("source" vs username DJ), mountpoint sesuai panel (/, /stream, /live), atau coba tipe SHOUTcast bila server bukan Icecast murni.`;
   }
   return `Server menolak koneksi: ${statusLine}`;
 }

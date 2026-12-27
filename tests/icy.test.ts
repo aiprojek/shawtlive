@@ -70,6 +70,11 @@ describe('src/server/icy helpers', () => {
     assert.match(src, /^SOURCE \/live HTTP\/1\.0\r\n/);
     assert.match(src, /Host: radio\.example\.com:8000\r\n/);
     assert.doesNotMatch(src, /Expect: 100-continue/);
+
+    const rootPut = buildIcecastHandshake({ ...payload, mountpoint: '/' }, 'PUT');
+    assert.match(rootPut, /^PUT \/ HTTP\/1\.1\r\n/);
+    const rootSrc = buildIcecastHandshake({ ...payload, mountpoint: '/' }, 'SOURCE');
+    assert.match(rootSrc, /^SOURCE \/ HTTP\/1\.0\r\n/);
   });
 
   it('ignores "source" username and appends SID on SHOUTcast v2', () => {
