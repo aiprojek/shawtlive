@@ -227,11 +227,13 @@ export function explainUpstreamError(
       return 'Radio.co menolak koneksi. Pastikan ada jadwal Live Event aktif saat ini dan password/DJ login sudah benar.';
     }
   }
+  const tlsNote = context?.tls === true ? 'TLS' : context?.tls === false ? 'non-TLS' : 'TCP/TLS';
+  const methodNote = context?.method || 'PUT/SOURCE';
   if (/401|unauthorized|invalid password/i.test(statusLine)) {
-    return 'Otentikasi ditolak (401). Periksa username ("source" atau DJ username), password source, atau mountpoint server.';
+    return `Otentikasi ditolak (401 — ${methodNote}, ${tlsNote}: ${statusLine}). Periksa username ("source" vs username DJ), password source/DJ (bukan password login panel), atau mountpoint server.`;
   }
   if (/403/.test(statusLine)) {
-    return 'Akses ditolak (403). Mountpoint mungkin sedang dipakai penyiar lain atau kredensial salah.';
+    return `Akses ditolak (403 — ${methodNote}, ${tlsNote}: ${statusLine}). Mountpoint mungkin sedang dipakai penyiar lain atau kredensial salah.`;
   }
   if (/404/.test(statusLine)) {
     return 'Mountpoint tidak ditemukan (404). Periksa penulisan mountpoint di panel server (contoh: /, /stream, atau /live).';
@@ -242,7 +244,6 @@ export function explainUpstreamError(
         ? 'SOURCE → PUT'
         : 'PUT → SOURCE'
       : context?.method || 'PUT/SOURCE';
-    const tlsNote = context?.tls === true ? 'TLS' : context?.tls === false ? 'non-TLS' : 'TCP/TLS';
     if (protocol === 'radioco') {
       return `Radio.co menutup koneksi tanpa respons (${modeNote}, ${tlsNote}). Periksa SSL/TLS, port, jadwal Live Event, atau coba tipe SHOUTcast jika panel memakai kredensial DJ SHOUTcast.`;
     }

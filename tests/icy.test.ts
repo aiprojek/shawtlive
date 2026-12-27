@@ -146,8 +146,11 @@ describe('src/server/icy helpers', () => {
     assert.match(explainUpstreamError('icecast', 'HTTP/1.0 403 Forbidden'), /403/);
     assert.match(explainUpstreamError('icecast', 'HTTP/1.0 404 Not Found'), /404/);
     assert.match(
-      explainUpstreamError('icecast', 'HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 401 Unauthorized'),
-      /401/,
+      explainUpstreamError('icecast', 'HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 401 Unauthorized', {
+        method: 'PUT',
+        tls: false,
+      }),
+      /401.*PUT.*non-TLS.*Unauthorized/i,
     );
     assert.match(
       explainUpstreamError('icecast', '', { triedFallback: true, method: 'SOURCE', tls: false }),

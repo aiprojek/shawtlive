@@ -340,7 +340,19 @@ export function RelayTab({
           )}
 
           {probe1 && !probe1.ok && (
-            <p className="mt-3 text-xs text-[#FCA5A5]">{probe1.error}</p>
+            <div className="mt-3 space-y-1 text-xs text-[#FCA5A5]">
+              <p>{probe1.error}</p>
+              {probe1.workers && probe1.workers.length > 0 && (
+                <ul className="space-y-0.5 text-[11px] text-[#FCA5A5]/85">
+                  {probe1.workers.map((w) => (
+                    <li key={w.index}>
+                      {w.configuredLabel || w.label || `Worker ${w.index + 1}`}:{' '}
+                      {w.error || 'Tidak dapat dihubungi.'}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           )}
           {probe1?.ok && probe1.requiresAuth === false && (
             <p className="mt-3 text-xs text-[#FBBF24]">

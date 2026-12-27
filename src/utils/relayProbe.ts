@@ -124,10 +124,14 @@ export async function probeWorkerDirect(
       latencyMs: Date.now() - t0,
       checkedAt: Date.now(),
     };
-  } catch {
+  } catch (err) {
+    const isTimeout =
+      err instanceof Error && (err.name === 'AbortError' || err.name === 'TimeoutError');
     return {
       ok: false,
-      error: 'Gagal menghubungi Worker secara langsung. Pastikan URL benar dan CORS/origin diizinkan.',
+      error: isTimeout
+        ? 'Waktu tunggu ke Worker habis (timeout).'
+        : 'Gagal menghubungi Worker secara langsung (jaringan/CORS/Error Worker). Pastikan URL benar dan Worker sudah ter-deploy.',
       checkedAt: Date.now(),
     };
   }
@@ -231,11 +235,15 @@ export async function probePath1Workers(
           policy: direct.policy,
         };
       }
+      const combinedError =
+        fromBackend?.error && /status \d{3}/i.test(fromBackend.error)
+          ? `${fromBackend.error}`
+          : direct.error || fromBackend?.error || 'Tidak dapat menghubungi Worker.';
       return {
         index: w.index,
         configuredLabel: w.label,
         ok: false,
-        error: direct.error || fromBackend?.error || 'Tidak dapat menghubungi Worker.',
+        error: combinedError,
       };
     }),
   );
