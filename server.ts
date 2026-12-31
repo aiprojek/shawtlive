@@ -294,7 +294,11 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
     throw new Error(`SHOUTcast hanya mendukung codec MP3 atau AAC (saat ini: ${cfg.encoding.codec.toUpperCase()}).`);
   }
 
-  const attempt = (method: 'PUT' | 'SOURCE', fallbackTried = false): Promise<net.Socket | tls.TLSSocket> =>
+  const attempt = (
+    method: 'PUT' | 'SOURCE' | 'ICE1',
+    fallbackTried = false,
+    fallbackFrom?: 'PUT' | 'SOURCE' | 'ICE1',
+  ): Promise<net.Socket | tls.TLSSocket> =>
     new Promise((resolve, reject) => {
       const safeCa = sanitizeCustomCa(cfg.customCa);
       const socket: net.Socket | tls.TLSSocket = cfg.tls
@@ -345,7 +349,14 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
         clearTimers();
         socket.removeAllListeners('data');
         socket.destroy();
-        attempt(method === 'PUT' ? 'SOURCE' : 'PUT', true).then(resolve, reject);
+        attempt(method === 'PUT' ? 'SOURCE' : 'PUT', true, method).then(resolve, reject);
+      };
+
+      const formatModeNote = () => {
+        const curLabel = method === 'ICE1' ? 'SOURCE ICE/1.0' : method;
+        if (!fallbackTried) return curLabel;
+        const fromLabel = fallbackFrom === 'ICE1' ? 'SOURCE ICE/1.0' : fallbackFrom || (method === 'PUT' ? 'SOURCE' : 'PUT');
+        return `${fromLabel} → ${curLabel}`;
       };
 
       const onTimeout = () => {
@@ -353,11 +364,7 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
           retryAlternateMethod();
           return;
         }
-        const modeNote = fallbackTried
-          ? method === 'PUT'
-            ? 'SOURCE → PUT'
-            : 'PUT → SOURCE'
-          : method;
+        const modeNote = formatModeNote();
         const tlsNote = cfg.tls ? 'TLS' : 'non-TLS';
         fail(
           new Error(
@@ -394,7 +401,7 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
           retryAlternateMethod();
           return;
         }
-        fail(new Error(explainUpstreamError(cfg.protocol, buffer, { triedFallback: fallbackTried, method, tls: Boolean(cfg.tls) })));
+        fail(new Error(explainUpstreamError(cfg.protocol, buffer, { triedFallback: fallbackTried, fallbackFrom, method, tls: Boolean(cfg.tls) })));
       });
 
       const onConnect = () => {
@@ -421,7 +428,7 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
           retryAlternateMethod();
           return;
         }
-        fail(new Error(explainUpstreamError(cfg.protocol, buffer, { triedFallback: fallbackTried, method, tls: Boolean(cfg.tls) })));
+        fail(new Error(explainUpstreamError(cfg.protocol, buffer, { triedFallback: fallbackTried, fallbackFrom, method, tls: Boolean(cfg.tls) })));
       };
 
       socket.on('data', (chunk: Buffer) => {
@@ -469,11 +476,11 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
           return;
         }
 
-        if (buffer.includes('\r\n\r\n') || buffer.includes('\n\n') || /^ICY\s+\d{3}[^\r\n]*\r?\n/i.test(buffer)) {
+        if (buffer.includes('\r\n\r\n') || buffer.includes('\n\n') || /^(?:ICY|ICE\/1\.\d)\s+\d{3}[^\r\n]*\r?\n/i.test(buffer)) {
           evaluateIcecastBuffer();
           return;
         }
-        if (/^HTTP\/1\.\d\s+\d{3}[^\r\n]*\r?\n/i.test(buffer)) {
+        if (/^(?:HTTP|ICE)\/1\.\d\s+\d{3}[^\r\n]*\r?\n/i.test(buffer)) {
           if (settleTimer !== null) clearTimeout(settleTimer);
           settleTimer = setTimeout(() => {
             if (!settled) evaluateIcecastBuffer();
@@ -482,7 +489,7 @@ async function openUpstreamSocket(cfg: ConnectPayload): Promise<net.Socket | tls
       });
     });
 
-  return attempt(cfg.icecastMethod === 'SOURCE' ? 'SOURCE' : 'PUT');
+  return attempt(cfg.icecastMethod === 'ICE1' ? 'ICE1' : cfg.icecastMethod === 'SOURCE' ? 'SOURCE' : 'PUT');
 }
 
 async function startServer() {
@@ -1303,7 +1310,7 @@ async function startServer() {
             host: String(msg.host ?? ''),
             port: Number(msg.port ?? 8000),
             protocol,
-            icecastMethod: msg.icecastMethod === 'SOURCE' ? 'SOURCE' : 'PUT',
+            icecastMethod: msg.icecastMethod === 'ICE1' ? 'ICE1' : msg.icecastMethod === 'SOURCE' ? 'SOURCE' : 'PUT',
             mountpoint: String(msg.mountpoint ?? '/stream'),
             username: String(msg.username ?? 'source'),
             password: String(msg.password ?? ''),

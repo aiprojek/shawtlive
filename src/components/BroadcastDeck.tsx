@@ -87,6 +87,7 @@ export function BroadcastDeck({
   onSetScheduledStartAt,
   networkLabel,
   networkOnline = true,
+  onUseSourceUsername,
 }: {
   config: ShawtConfig;
   activeServer: ServerProfile | null;
@@ -137,6 +138,7 @@ export function BroadcastDeck({
   onSetScheduledStartAt?: (ts: number | null) => void;
   networkLabel?: string;
   networkOnline?: boolean;
+  onUseSourceUsername?: () => void;
 }) {
   const rawSongValue = currentRawSong ?? currentSong;
   const [songDraft, setSongDraft] = useState(rawSongValue);
@@ -374,14 +376,38 @@ export function BroadcastDeck({
         />
       )}
 
-      {connectionError && !isLive && (
-        <div
-          role="alert"
-          className="rounded-xl bg-[#2A1717] border border-[#E5483F]/35 px-3.5 py-2.5 text-xs text-[#FCA5A5] leading-relaxed"
-        >
-          {connectionError}
-        </div>
-      )}
+      {connectionError && !isLive && (() => {
+        const showUseSourceHint =
+          Boolean(onUseSourceUsername) &&
+          /401|unauthorized|invalid password/i.test(connectionError) &&
+          activeServer !== null &&
+          (activeServer.type === 'icecast' || activeServer.type === 'radioco') &&
+          activeServer.username.trim() !== '' &&
+          activeServer.username.trim().toLowerCase() !== 'source';
+
+        return (
+          <div
+            role="alert"
+            className="rounded-xl bg-[#2A1717] border border-[#E5483F]/35 px-3.5 py-2.5 text-xs text-[#FCA5A5] leading-relaxed"
+          >
+            <p>{connectionError}</p>
+            {showUseSourceHint && (
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-[#E5483F]/20 pt-2">
+                <span className="text-[11px] text-[#FECACA]">
+                  Sebagian server Icecast meminta username <span className="font-mono font-medium">source</span>, bukan username panel atau DJ.
+                </span>
+                <button
+                  type="button"
+                  onClick={onUseSourceUsername}
+                  className="rounded-lg border border-[#F87171]/40 bg-[#3B1E1E] px-2.5 py-1 text-[11px] font-medium text-[#FEE2E2] transition-colors hover:bg-[#4A2525] cursor-pointer"
+                >
+                  Ganti ke username &quot;source&quot;
+                </button>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {isLive && healthWarning && (
         <div

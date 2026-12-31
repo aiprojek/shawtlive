@@ -577,6 +577,9 @@ function buildIcecastReq(cfg, method) {
     lines.push(`PUT ${safeMount} HTTP/1.1`);
     lines.push(`Host: ${formatHostForUrl(clean(cfg.host))}:${cfg.port}`);
     lines.push('Expect: 100-continue');
+  } else if (method === 'ICE1') {
+    lines.push(`SOURCE ${safeMount} ICE/1.0`);
+    lines.push(`Host: ${formatHostForUrl(clean(cfg.host))}:${cfg.port}`);
   } else {
     lines.push(`SOURCE ${safeMount} HTTP/1.0`);
     lines.push(`Host: ${formatHostForUrl(clean(cfg.host))}:${cfg.port}`);
@@ -604,7 +607,7 @@ function extractFinalHttpStatusLine(rawResponse) {
     const cleanLine = cleanUpstreamText(line, 160);
     if (!cleanLine) continue;
     if (!firstNonEmpty) firstNonEmpty = cleanLine;
-    if (/^(?:HTTP\/1\.\d|ICY)\s+\d{3}\b/i.test(cleanLine)) {
+    if (/^(?:HTTP\/1\.\d|ICY|ICE\/1\.\d)\s+\d{3}\b/i.test(cleanLine)) {
       lastStatusLine = cleanLine;
     }
   }
@@ -612,14 +615,14 @@ function extractFinalHttpStatusLine(rawResponse) {
 }
 
 function isIcecastSuccessStatusLine(statusLine) {
-  return /^(?:HTTP\/1\.\d|ICY)\s+(100|200)\b/i.test(String(statusLine || '').trim());
+  return /^(?:HTTP\/1\.\d|ICY|ICE\/1\.\d)\s+(100|200)\b/i.test(String(statusLine || '').trim());
 }
 
 function shouldFallbackIcecastPutToSource(statusLine) {
   const s = String(statusLine || '').trim();
   if (!s) return true;
-  if (!/^(?:HTTP\/1\.\d|ICY)\s+\d{3}\b/i.test(s)) return true;
-  return /^HTTP\/1\.\d\s+(400|405|411|417|501)\b/i.test(s);
+  if (!/^(?:HTTP\/1\.\d|ICY|ICE\/1\.\d)\s+\d{3}\b/i.test(s)) return true;
+  return /^(?:HTTP|ICE)\/1\.\d\s+(400|405|411|417|501)\b/i.test(s);
 }
 
 function explainShoutcastRejection(rawResponse) {
@@ -642,12 +645,19 @@ function explainShoutcastRejection(rawResponse) {
   return `SHOUTcast menolak koneksi: ${text}`;
 }
 
-function explainIcecastRejection(cfg, statusLine, triedFallback, method) {
+function formatIcecastMethodLabel(method) {
+  if (method === 'ICE1') return 'SOURCE ICE/1.0';
+  if (method === 'SOURCE') return 'SOURCE';
+  if (method === 'PUT') return 'PUT';
+  return 'PUT/SOURCE';
+}
+
+function explainIcecastRejection(cfg, statusLine, triedFallback, method, fallbackFrom) {
   if (cfg.protocol === 'radioco' && /401|403|invalid password|unauthorized/i.test(statusLine)) {
     return 'Radio.co menolak koneksi. Pastikan jadwal Live Event aktif dan password benar.';
   }
   const tlsNote = cfg.tls ? 'TLS' : 'non-TLS';
-  const methodNote = method || 'PUT/SOURCE';
+  const methodNote = formatIcecastMethodLabel(method);
   if (/401|unauthorized|invalid password/i.test(statusLine)) {
     return `Otentikasi ditolak (401 — ${methodNote}, ${tlsNote}: ${statusLine}). Periksa username ("source" vs username DJ), password source/DJ (bukan password login panel), atau mountpoint server.`;
   }
@@ -659,10 +669,12 @@ function explainIcecastRejection(cfg, statusLine, triedFallback, method) {
   }
   if (!statusLine) {
     const modeNote = triedFallback
-      ? method === 'PUT'
-        ? 'SOURCE → PUT'
-        : 'PUT → SOURCE'
-      : method || 'PUT/SOURCE';
+      ? fallbackFrom
+        ? `${formatIcecastMethodLabel(fallbackFrom)} → ${methodNote}`
+        : method === 'PUT'
+          ? 'SOURCE → PUT'
+          : 'PUT → SOURCE'
+      : methodNote;
     if (cfg.protocol === 'radioco') {
       return `Radio.co menutup koneksi tanpa respons (${modeNote}, ${tlsNote}). Periksa SSL/TLS, port, jadwal Live Event, atau coba tipe SHOUTcast jika panel memakai kredensial DJ SHOUTcast.`;
     }
@@ -1395,7 +1407,7 @@ async function handleWebSocket(request, env, ctx) {
         }
         await w.write(encoder.encode(buildShoutcastHeaders(cfg)));
       } else {
-        const method = cfg.icecastMethod === 'SOURCE' ? 'SOURCE' : 'PUT';
+        const method = cfg.icecastMethod === 'ICE1' ? 'ICE1' : cfg.icecastMethod === 'SOURCE' ? 'SOURCE' : 'PUT';
         const altMethod = method === 'PUT' ? 'SOURCE' : 'PUT';
         await w.write(encoder.encode(buildIcecastReq(cfg, method)));
         let resp = '';
@@ -1404,10 +1416,10 @@ async function handleWebSocket(request, env, ctx) {
           const iceRead = await readHandshakeUntil(
             r,
             decoder,
-            (buf) => buf.includes('\r\n\r\n') || buf.includes('\n\n') || /^ICY\s+\d{3}[^\r\n]*\r?\n/i.test(buf),
+            (buf) => buf.includes('\r\n\r\n') || buf.includes('\n\n') || /^(?:ICY|ICE\/1\.\d)\s+\d{3}[^\r\n]*\r?\n/i.test(buf),
             method === 'PUT' ? 5000 : 10000,
             8192,
-            { predicate: (buf) => /^HTTP\/1\.\d\s+\d{3}[^\r\n]*\r?\n/i.test(buf), delayMs: 250 },
+            { predicate: (buf) => /^(?:HTTP|ICE)\/1\.\d\s+\d{3}[^\r\n]*\r?\n/i.test(buf), delayMs: 250 },
           );
           resp = iceRead.buffer;
           pendingRead = iceRead.pendingRead;
@@ -1420,14 +1432,13 @@ async function handleWebSocket(request, env, ctx) {
             try { r.releaseLock(); } catch {}
             try { w.releaseLock(); } catch {}
             try { await socket.close(); } catch {}
-            return openUpstream({ ...cfg, icecastMethod: altMethod, _methodFallbackTried: true });
+            return openUpstream({ ...cfg, icecastMethod: altMethod, _methodFallbackTried: true, _methodFallbackFrom: method });
           }
           if (/habis/i.test(String(readErr?.message || ''))) {
+            const curLabel = formatIcecastMethodLabel(method);
             const modeNote = cfg._methodFallbackTried
-              ? method === 'PUT'
-                ? 'SOURCE → PUT'
-                : 'PUT → SOURCE'
-              : method;
+              ? `${formatIcecastMethodLabel(cfg._methodFallbackFrom || (method === 'PUT' ? 'SOURCE' : 'PUT'))} → ${curLabel}`
+              : curLabel;
             const tlsNote = cfg.tls ? 'TLS' : 'non-TLS';
             throw publicError(`Waktu handshake server habis (${modeNote}, ${tlsNote}). Periksa SSL/TLS, port source/DJ, atau apakah host memblokir koneksi relay.`);
           }
@@ -1443,9 +1454,9 @@ async function handleWebSocket(request, env, ctx) {
             try { r.releaseLock(); } catch {}
             try { w.releaseLock(); } catch {}
             try { await socket.close(); } catch {}
-            return openUpstream({ ...cfg, icecastMethod: altMethod, _methodFallbackTried: true });
+            return openUpstream({ ...cfg, icecastMethod: altMethod, _methodFallbackTried: true, _methodFallbackFrom: method });
           }
-          throw publicError(explainIcecastRejection(cfg, finalLine, Boolean(cfg._methodFallbackTried), method));
+          throw publicError(explainIcecastRejection(cfg, finalLine, Boolean(cfg._methodFallbackTried), method, cfg._methodFallbackFrom));
         }
       }
     } catch (err) {

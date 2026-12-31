@@ -217,7 +217,7 @@ function sanitizeServer(raw: unknown): ServerProfile | null {
     username: typeof r.username === 'string' ? r.username.slice(0, 128) : 'source',
     mountpoint: typeof r.mountpoint === 'string' ? r.mountpoint.slice(0, 200) : '/live',
     shoutcastSid: Math.round(clampNum(r.shoutcastSid, 1, 999, 1)),
-    icecastMethod: r.icecastMethod === 'SOURCE' ? 'SOURCE' : 'PUT',
+    icecastMethod: r.icecastMethod === 'ICE1' ? 'ICE1' : r.icecastMethod === 'SOURCE' ? 'SOURCE' : 'PUT',
     tls: Boolean(r.tls),
     whipUrl: typeof r.whipUrl === 'string' ? r.whipUrl.trim().slice(0, 1024) : '',
     whipToken: typeof r.whipToken === 'string' ? r.whipToken.trim().slice(0, 1024) : '',
@@ -711,7 +711,7 @@ export function exportButtRc(config: ShawtConfig, opts?: { includeSecrets?: bool
     lines.push(`tls = ${srv.tls ? 1 : 0}`);
     lines.push(`mount = ${iniLineVal(srv.mountpoint)}`);
     lines.push(`usr = ${iniLineVal(srv.username)}`);
-    lines.push(`protocol = ${srv.icecastMethod === 'SOURCE' ? 0 : 1}`);
+    lines.push(`protocol = ${srv.icecastMethod === 'ICE1' ? 2 : srv.icecastMethod === 'SOURCE' ? 0 : 1}`);
     lines.push(`custom_stats_url = ${iniLineVal(srv.customStatsUrl)}`);
     lines.push(`custom_stats_mount = ${iniLineVal(srv.customStatsMount)}`);
     if (srv.type === 'whip') {
@@ -939,7 +939,7 @@ export function importButtRcOrJson(text: string): ShawtConfig {
       mountpoint: s.mount || '/stream',
       shoutcastSid: parsedSid,
       tls: s.tls === '1',
-      icecastMethod: s.protocol === '0' ? 'SOURCE' : 'PUT',
+      icecastMethod: s.protocol === '2' ? 'ICE1' : s.protocol === '0' ? 'SOURCE' : 'PUT',
       customStatsUrl: s.custom_stats_url ?? '',
       customStatsMount: s.custom_stats_mount ?? '',
       whipUrl: s.whip_url ?? '',

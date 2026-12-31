@@ -732,18 +732,21 @@ export function ConnectionsTab({
                           <StudioSelect
                             id="srv-method"
                             value={editingServer.icecastMethod}
-                            onChange={(e) =>
+                            onChange={(e) => {
+                              const v = e.target.value;
                               setEditingServer({
                                 ...editingServer,
-                                icecastMethod: e.target.value === 'SOURCE' ? 'SOURCE' : 'PUT',
-                              })
-                            }
+                                icecastMethod:
+                                  v === 'SOURCE' ? 'SOURCE' : v === 'ICE1' ? 'ICE1' : 'PUT',
+                              });
+                            }}
                           >
                             <option value="PUT">PUT (Icecast 2.4+ · auto fallback)</option>
-                            <option value="SOURCE">SOURCE (Icecast lama / kompatibel)</option>
+                            <option value="SOURCE">SOURCE (HTTP/1.0 · Icecast lama)</option>
+                            <option value="ICE1">SOURCE (ICE/1.0 — server lama / kompatibel)</option>
                           </StudioSelect>
                           <p className="mt-1.5 text-[11px] leading-relaxed text-[#8B92A0]">
-                            Otomatis beralih ke SOURCE bila PUT ditolak, timeout, atau koneksi ditutup. Untuk Centova Cast / Icecast lama, pilih SOURCE dan cek apakah username memakai <span className="font-mono">source</span> atau username DJ.
+                            Otomatis beralih bila metode awal ditolak, timeout, atau koneksi ditutup (kecuali 401/403/404). Untuk Icecast lama / Centova Cast, coba <span className="font-mono">SOURCE (HTTP/1.0)</span> atau <span className="font-mono">SOURCE (ICE/1.0)</span>, dan pastikan username memakai <span className="font-mono">source</span> atau username DJ.
                           </p>
                         </div>
                         {editingServer.type === 'radioco' && (

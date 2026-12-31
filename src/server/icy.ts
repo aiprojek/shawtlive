@@ -36,7 +36,7 @@ export interface ConnectPayload {
   host: string;
   port: number;
   protocol: ServerProtocol;
-  icecastMethod?: 'PUT' | 'SOURCE';
+  icecastMethod?: 'PUT' | 'SOURCE' | 'ICE1';
   mountpoint?: string;
   username?: string;
   password: string;
@@ -80,7 +80,7 @@ export function extractFinalHttpStatusLine(rawResponse: string): string {
     const cleanLine = line.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 160);
     if (!cleanLine) continue;
     if (!firstNonEmpty) firstNonEmpty = cleanLine;
-    if (/^(?:HTTP\/1\.\d|ICY)\s+\d{3}\b/i.test(cleanLine)) {
+    if (/^(?:HTTP\/1\.\d|ICY|ICE\/1\.\d)\s+\d{3}\b/i.test(cleanLine)) {
       lastStatusLine = cleanLine;
     }
   }
@@ -88,16 +88,16 @@ export function extractFinalHttpStatusLine(rawResponse: string): string {
 }
 
 export function isIcecastSuccessStatusLine(statusLine: string): boolean {
-  return /^(?:HTTP\/1\.\d|ICY)\s+(100|200)\b/i.test(String(statusLine ?? '').trim());
+  return /^(?:HTTP\/1\.\d|ICY|ICE\/1\.\d)\s+(100|200)\b/i.test(String(statusLine ?? '').trim());
 }
 
 export function shouldFallbackIcecastPutToSource(statusLine: string): boolean {
   const cleanLine = String(statusLine ?? '').trim();
   // Server menutup koneksi kosong atau membalas non-HTTP saat menerima PUT
   if (!cleanLine) return true;
-  if (!/^(?:HTTP\/1\.\d|ICY)\s+\d{3}\b/i.test(cleanLine)) return true;
+  if (!/^(?:HTTP\/1\.\d|ICY|ICE\/1\.\d)\s+\d{3}\b/i.test(cleanLine)) return true;
   // Kode penolakan metode/header PUT (jangan retry pada 401/403/404 agar tidak memicu blokir)
-  return /^HTTP\/1\.\d\s+(400|405|411|417|501)\b/i.test(cleanLine);
+  return /^(?:HTTP|ICE)\/1\.\d\s+(400|405|411|417|501)\b/i.test(cleanLine);
 }
 
 export function codecMimeType(codec: AudioCodec): string {
@@ -114,7 +114,7 @@ export function codecMimeType(codec: AudioCodec): string {
   }
 }
 
-export function buildIcecastHandshake(payload: ConnectPayload, method: 'PUT' | 'SOURCE'): string {
+export function buildIcecastHandshake(payload: ConnectPayload, method: 'PUT' | 'SOURCE' | 'ICE1'): string {
   const mount = normalizeMountpoint(payload.mountpoint);
   const user = cleanHeaderValue(payload.username || 'source', 128) || 'source';
   const pass = cleanSecretValue(payload.password, 256);
@@ -128,6 +128,9 @@ export function buildIcecastHandshake(payload: ConnectPayload, method: 'PUT' | '
     lines.push(`PUT ${mount} HTTP/1.1`);
     lines.push(`Host: ${formatHostForUrl(cleanHeaderValue(payload.host))}:${payload.port}`);
     lines.push('Expect: 100-continue');
+  } else if (method === 'ICE1') {
+    lines.push(`SOURCE ${mount} ICE/1.0`);
+    lines.push(`Host: ${formatHostForUrl(cleanHeaderValue(payload.host))}:${payload.port}`);
   } else {
     lines.push(`SOURCE ${mount} HTTP/1.0`);
     lines.push(`Host: ${formatHostForUrl(cleanHeaderValue(payload.host))}:${payload.port}`);
@@ -189,8 +192,16 @@ export function buildShoutcastHeaders(payload: ConnectPayload): string {
 
 export interface UpstreamErrorContext {
   triedFallback?: boolean;
-  method?: 'PUT' | 'SOURCE';
+  fallbackFrom?: 'PUT' | 'SOURCE' | 'ICE1';
+  method?: 'PUT' | 'SOURCE' | 'ICE1';
   tls?: boolean;
+}
+
+function formatIcecastMethodLabel(method?: 'PUT' | 'SOURCE' | 'ICE1'): string {
+  if (method === 'ICE1') return 'SOURCE ICE/1.0';
+  if (method === 'SOURCE') return 'SOURCE';
+  if (method === 'PUT') return 'PUT';
+  return 'PUT/SOURCE';
 }
 
 export function explainShoutcastRejection(rawResponse: string): string {
@@ -228,7 +239,7 @@ export function explainUpstreamError(
     }
   }
   const tlsNote = context?.tls === true ? 'TLS' : context?.tls === false ? 'non-TLS' : 'TCP/TLS';
-  const methodNote = context?.method || 'PUT/SOURCE';
+  const methodNote = formatIcecastMethodLabel(context?.method);
   if (/401|unauthorized|invalid password/i.test(statusLine)) {
     return `Otentikasi ditolak (401 — ${methodNote}, ${tlsNote}: ${statusLine}). Periksa username ("source" vs username DJ), password source/DJ (bukan password login panel), atau mountpoint server.`;
   }
@@ -240,10 +251,12 @@ export function explainUpstreamError(
   }
   if (!statusLine) {
     const modeNote = context?.triedFallback
-      ? context?.method === 'PUT'
-        ? 'SOURCE → PUT'
-        : 'PUT → SOURCE'
-      : context?.method || 'PUT/SOURCE';
+      ? context?.fallbackFrom
+        ? `${formatIcecastMethodLabel(context.fallbackFrom)} → ${methodNote}`
+        : context?.method === 'PUT'
+          ? 'SOURCE → PUT'
+          : 'PUT → SOURCE'
+      : methodNote;
     if (protocol === 'radioco') {
       return `Radio.co menutup koneksi tanpa respons (${modeNote}, ${tlsNote}). Periksa SSL/TLS, port, jadwal Live Event, atau coba tipe SHOUTcast jika panel memakai kredensial DJ SHOUTcast.`;
     }

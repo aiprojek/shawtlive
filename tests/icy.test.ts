@@ -75,6 +75,11 @@ describe('src/server/icy helpers', () => {
     assert.match(rootPut, /^PUT \/ HTTP\/1\.1\r\n/);
     const rootSrc = buildIcecastHandshake({ ...payload, mountpoint: '/' }, 'SOURCE');
     assert.match(rootSrc, /^SOURCE \/ HTTP\/1\.0\r\n/);
+
+    const ice1 = buildIcecastHandshake(payload, 'ICE1');
+    assert.match(ice1, /^SOURCE \/live ICE\/1\.0\r\n/);
+    assert.match(ice1, /Host: radio\.example\.com:8000\r\n/);
+    assert.doesNotMatch(ice1, /Expect: 100-continue/);
   });
 
   it('ignores "source" username and appends SID on SHOUTcast v2', () => {
@@ -118,7 +123,12 @@ describe('src/server/icy helpers', () => {
       extractFinalHttpStatusLine('ICY 200 OK\r\n\r\n'),
       'ICY 200 OK',
     );
+    assert.equal(
+      extractFinalHttpStatusLine('ICE/1.0 200 OK\r\n\r\n'),
+      'ICE/1.0 200 OK',
+    );
     assert.equal(isIcecastSuccessStatusLine('ICY 200 OK'), true);
+    assert.equal(isIcecastSuccessStatusLine('ICE/1.0 200 OK'), true);
     assert.equal(isIcecastSuccessStatusLine('HTTP/1.1 100 Continue'), true);
     assert.equal(isIcecastSuccessStatusLine('HTTP/1.1 401 Unauthorized'), false);
     assert.equal(
@@ -153,12 +163,28 @@ describe('src/server/icy helpers', () => {
       /401.*PUT.*non-TLS.*Unauthorized/i,
     );
     assert.match(
+      explainUpstreamError('icecast', 'ICE/1.0 401 Unauthorized', {
+        method: 'ICE1',
+        tls: false,
+      }),
+      /401.*SOURCE ICE\/1\.0.*non-TLS/i,
+    );
+    assert.match(
       explainUpstreamError('icecast', '', { triedFallback: true, method: 'SOURCE', tls: false }),
       /PUT → SOURCE.*non-TLS.*SSL\/TLS.*mountpoint/i,
     );
     assert.match(
       explainUpstreamError('icecast', '', { triedFallback: true, method: 'PUT', tls: false }),
       /SOURCE → PUT.*non-TLS.*SHOUTcast/i,
+    );
+    assert.match(
+      explainUpstreamError('icecast', '', {
+        triedFallback: true,
+        fallbackFrom: 'ICE1',
+        method: 'PUT',
+        tls: false,
+      }),
+      /SOURCE ICE\/1\.0 → PUT/i,
     );
     assert.match(
       explainUpstreamError('radioco', '', { triedFallback: true, method: 'SOURCE', tls: true }),

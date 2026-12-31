@@ -2918,6 +2918,19 @@ export default function App() {
       onSetScheduledStartAt={handleSetScheduledStartAt}
       networkLabel={networkStatus.label}
       networkOnline={networkStatus.online}
+      onUseSourceUsername={() => {
+        const targetId = config.activeServerId;
+        if (!targetId) return;
+        setConfig((prev) => ({
+          ...prev,
+          servers: prev.servers.map((srv) =>
+            srv.id === targetId ? { ...srv, username: 'source' } : srv,
+          ),
+        }));
+        setConnectionError(null);
+        addLog('info', 'Username diubah ke "source". Tekan Mulai Siaran untuk mencoba lagi.');
+        showToast('Username diubah ke "source".');
+      }}
     />
   );
 

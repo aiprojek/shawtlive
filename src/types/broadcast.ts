@@ -17,7 +17,7 @@ export interface ServerProfile {
   username: string;
   mountpoint: string;
   shoutcastSid: number;
-  icecastMethod: 'PUT' | 'SOURCE';
+  icecastMethod: 'PUT' | 'SOURCE' | 'ICE1';
   tls: boolean;
   // WebRTC WHIP (RFC 9725)
   whipUrl: string;
